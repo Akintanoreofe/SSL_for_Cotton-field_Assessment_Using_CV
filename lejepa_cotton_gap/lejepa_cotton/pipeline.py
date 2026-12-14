@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from functools import partial
 from pathlib import Path
-from typing import Dict, Iterable, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -18,11 +18,16 @@ import torch
 from torch.utils.data import DataLoader
 
 from .core_evaluation import (
+    BackboneEmbedder,
+    CountedImageDataset,
     DetectionEvalConfig,
     ProbeEvalConfig,
     build_probe_loaders,
+    build_backbone_for_variant,
     classification_summary,
     detection_init_weights,
+    detection_split_counts,
+    detector_boll_counts,
     coco_state_dict,
     display_variant_name,
     extract_embeddings,
@@ -31,11 +36,14 @@ from .core_evaluation import (
     predict,
     save_box_predictions,
     prepare_detection_split,
+    subset_metadata,
     ultralytics_device,
     validate_detector,
 )
 from .core_pretraining import (
     PretrainConfig,
+    YOLOv8MultiScaleBackbone,
+    build_eval_transform,
     YOLOv8GAPEncoder,
     build_pretraining_loader,
     pretrain,
@@ -49,7 +57,9 @@ from .visualization import (
     save_detection_overlays,
     save_metric_bars,
     save_pca_2d,
+    save_pca_2d_values,
     save_pca_3d,
+    save_pca_3d_values,
     save_pretraining_loss_curves,
     save_probe_loss_curves,
 )
@@ -258,7 +268,121 @@ def run_detection_evaluation(cfg: DetectionEvalConfig, max_overlays: int = 20) -
     save_detection_curves(run_dirs, cfg.output_dir / "plots" / "detection_curves.png")
     save_metric_bars(summary, DETECTION_METRICS, "Cotton boll detection: LeJEPA vs COCO",
                      cfg.output_dir / "plots" / "detection_metrics.png")
+    run_detection_pca(cfg, finetuned_weights={v: d / "weights" / "best.pt" for v, d in run_dirs.items()})
     return summary
+
+
+def finetuned_detector_weights(cfg: DetectionEvalConfig) -> Dict[str, Path]:
+    """Find fine-tuned detectors in ``cfg.runs_dir``.
+
+    Picks up runs named after a variant (:func:`run_detection_evaluation`) and
+    the final runs of :func:`lejepa_cotton.tuning.retrain_best`
+    (``final_<arm>_seed<k>``); tuning trials are ignored.
+
+    Parameters
+    ----------
+    cfg : DetectionEvalConfig
+        Detection configuration.
+
+    Returns
+    -------
+    dict of str to pathlib.Path
+        Run name to ``weights/best.pt``.
+    """
+    if not cfg.runs_dir.exists():
+        return {}
+    found = {}
+    for run_dir in sorted(cfg.runs_dir.iterdir()):
+        best = run_dir / "weights" / "best.pt"
+        if best.exists() and (run_dir.name in cfg.variants or run_dir.name.startswith("final_")):
+            found[run_dir.name] = best
+    return found
+
+
+def save_count_pca(features: np.ndarray, counts: np.ndarray, title: str, plots_dir: Path, stem: str,
+                   hover: Optional[List[str]] = None) -> Tuple[Path, Path]:
+    """Write the 2-D (PNG) and 3-D (HTML) PCA plots coloured by boll count.
+
+    Parameters
+    ----------
+    features : numpy.ndarray
+        Embeddings ``(N, D)``.
+    counts : numpy.ndarray
+        Boll count per row (``NaN`` = unknown).
+    title : str
+        Plot title.
+    plots_dir : pathlib.Path
+        Destination folder.
+    stem : str
+        File stem; files are ``pca2d_bolls_<stem>.png`` and ``pca3d_bolls_<stem>.html``.
+    hover : list of str or None, default=None
+        Hover text for the 3-D plot.
+
+    Returns
+    -------
+    tuple of pathlib.Path
+        The 2-D and 3-D files.
+    """
+    return (save_pca_2d_values(features, counts, title, Path(plots_dir) / f"pca2d_bolls_{stem}.png"),
+            save_pca_3d_values(features, counts, title, Path(plots_dir) / f"pca3d_bolls_{stem}.html", hover=hover))
+
+
+def run_detection_pca(cfg: DetectionEvalConfig, split: Optional[str] = None,
+                      finetuned_weights: Optional[Dict[str, Path]] = None, include_pretrained: bool = True,
+                      batch_size: int = 16) -> Dict[str, Tuple[Path, Path]]:
+    """PCA of backbone GAP features on detection images, coloured by ground-truth boll count.
+
+    For every variant the pretrained backbone (before fine-tuning) is plotted
+    and, for every fine-tuned detector found, its backbone after fine-tuning.
+    Counts are the number of label boxes per image.
+
+    Parameters
+    ----------
+    cfg : DetectionEvalConfig
+        Detection configuration; the split must already exist in ``cfg.split_dir``.
+    split : str or None, default=None
+        Split to embed; ``None`` uses ``"test"`` when it exists, else ``"val"``.
+    finetuned_weights : dict of str to pathlib.Path or None, default=None
+        Run name to fine-tuned ``best.pt``; ``None`` uses :func:`finetuned_detector_weights`.
+    include_pretrained : bool, default=True
+        Also plot the backbones before fine-tuning.
+    batch_size : int, default=16
+        Images per forward pass.
+
+    Returns
+    -------
+    dict of str to tuple of pathlib.Path
+        Plot name to its 2-D PNG and 3-D HTML files (in ``<output_dir>/plots/pca_bolls/``).
+    """
+    if split is None:
+        split = "test" if (cfg.split_dir / "images" / "test").exists() else "val"
+    images, counts = detection_split_counts(cfg.split_dir, split)
+    if not images:
+        raise FileNotFoundError(f"No images in {cfg.split_dir / 'images' / split}; prepare the split first.")
+    loader = DataLoader(CountedImageDataset(images, counts, build_eval_transform(cfg.image_size)),
+                        batch_size=batch_size, shuffle=False, num_workers=0)
+    device = select_device(cfg.device)
+    backbones: Dict[str, Tuple[str, object]] = {}
+    if include_pretrained:
+        for variant in cfg.variants:
+            backbones[f"{variant}_pretrained"] = (f"{display_variant_name(variant)} backbone before fine-tuning",
+                                                  lambda v=variant: build_backbone_for_variant(v, cfg.weights))
+    weights = finetuned_detector_weights(cfg) if finetuned_weights is None else finetuned_weights
+    for name, path in weights.items():
+        if Path(path).exists():
+            backbones[f"{name}_finetuned"] = (f"{name} backbone after fine-tuning",
+                                              lambda p=path: YOLOv8MultiScaleBackbone(str(p)))
+    plots_dir = cfg.output_dir / "plots" / "pca_bolls"
+    hover = [p.name for p in images]
+    written = {}
+    print(f"Detection PCA on {len(images)} {split} images (bolls per image: {counts.min():.0f}-{counts.max():.0f}, "
+          f"mean {counts.mean():.1f})")
+    for name, (title, build) in backbones.items():
+        embedder = BackboneEmbedder(build()).to(device)
+        features, values = extract_embeddings(embedder, loader)
+        written[name] = save_count_pca(features, values, f"{title} ({split} split)", plots_dir, name, hover)
+        del embedder
+    return written
 
 
 def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
@@ -278,16 +402,34 @@ def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
     device = select_device(cfg.device)
     plots_dir = cfg.output_dir / "plots"
     train_loader, test_loader = build_probe_loaders(cfg)
+    meta = subset_metadata(test_loader)
+    conditions = meta["conditions"]
+    condition_names = list(dict.fromkeys(conditions))
+    counts, count_source = resolve_probe_counts(cfg, meta)
+    pd.DataFrame({"image": meta["paths"], "condition": conditions, "boll_count": counts}).to_csv(
+        cfg.output_dir / "probe_test_images.csv", index=False)
+    hover = [f"{Path(p).name} ({c})" for p, c in zip(meta["paths"], conditions)]
     rows, histories = [], {}
     for variant in cfg.variants:
         probe, histories[variant] = fit_probe_variant(variant, cfg, train_loader, test_loader)
         predictions, labels, _ = predict(probe, test_loader, device)
         summary = classification_summary(labels, predictions, cfg.class_names)
         print(f"\n[{variant}] linear probe on test split\n{summary['report']}")
-        rows.append({"variant": variant, "accuracy": summary["accuracy"], "macro_f1": summary["macro_f1"]})
+        row = {"variant": variant, "accuracy": summary["accuracy"], "macro_f1": summary["macro_f1"]}
+        display_name = display_variant_name(variant)
+        if len(condition_names) > 1:
+            for condition in condition_names:
+                mask = conditions == condition
+                part = classification_summary(labels[mask], predictions[mask], cfg.class_names)
+                row.update({f"accuracy_{condition}": part["accuracy"], f"macro_f1_{condition}": part["macro_f1"]})
+                print(f"[{variant}] {condition}: accuracy {part['accuracy']:.4f}, macro F1 {part['macro_f1']:.4f} "
+                      f"({int(mask.sum())} test images)")
+                save_confusion_matrix(part["confusion"], cfg.class_names,
+                                      f"{display_name} ({condition}): confusion matrix",
+                                      plots_dir / f"confusion_{variant}_{condition}.png")
+        rows.append(row)
 
         histories[variant].to_csv(cfg.output_dir / f"probe_history_{variant}.csv", index=False)
-        display_name = display_variant_name(variant)
         save_confusion_matrix(summary["confusion"], cfg.class_names, f"{display_name}: confusion matrix",
                               plots_dir / f"confusion_{variant}.png")
         features, feature_labels = extract_embeddings(probe, test_loader)
@@ -296,6 +438,14 @@ def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
                     legend_title="plot status")
         save_pca_3d(features, names, f"{display_name}: GAP features (test)", plots_dir / f"pca3d_{variant}.html",
                     legend_title="plot status")
+        if len(condition_names) > 1:
+            save_pca_2d(features, conditions, f"{display_name}: GAP features by condition (test)",
+                        plots_dir / f"pca2d_condition_{variant}.png", legend_title="condition")
+            save_pca_3d(features, conditions, f"{display_name}: GAP features by condition (test)",
+                        plots_dir / f"pca3d_condition_{variant}.html", legend_title="condition")
+        if np.isfinite(counts).any():
+            save_count_pca(features, counts, f"{display_name}: GAP features by boll count (test; {count_source})",
+                           plots_dir, variant, hover)
 
     summary_frame = pd.DataFrame(rows)
     summary_frame.to_csv(cfg.output_dir / "probe_summary.csv", index=False)
@@ -303,6 +453,45 @@ def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
     save_metric_bars(summary_frame, PROBE_METRICS, "Plot-status linear probe: LeJEPA vs COCO",
                      plots_dir / "probe_metrics.png")
     return summary_frame
+
+
+def resolve_probe_counts(cfg: ProbeEvalConfig, meta: Dict[str, np.ndarray]) -> Tuple[np.ndarray, str]:
+    """Boll count of every probe test image, for the boll-count PCA.
+
+    Counts from the annotation file or a YOLO label file are used first;
+    images still without a count are counted with ``cfg.count_weights``
+    (a fine-tuned detector) when that file exists.
+
+    Parameters
+    ----------
+    cfg : ProbeEvalConfig
+        Probe configuration.
+    meta : dict
+        Output of :func:`subset_metadata` for the test loader.
+
+    Returns
+    -------
+    counts : numpy.ndarray
+        Count per test image (``NaN`` where still unknown).
+    source : str
+        Short description of where the counts came from, used in plot titles.
+    """
+    counts = meta["boll_counts"].copy()
+    missing = ~np.isfinite(counts)
+    sources = ["annotated"] if (~missing).any() else []
+    if missing.any():
+        weights = cfg.count_weights
+        if weights is not None and weights.exists():
+            print(f"Counting bolls in {int(missing.sum())} probe test images with {weights}")
+            counts[missing] = detector_boll_counts(weights, [Path(p) for p in meta["paths"][missing]],
+                                                   cfg.image_size, cfg.count_conf,
+                                                   ultralytics_device(select_device(cfg.device)))
+            sources.append(f"predicted by {weights.parent.parent.name}")
+        else:
+            reason = f"{weights} does not exist yet" if weights is not None else "count_weights is not set"
+            print(f"WARNING: {int(missing.sum())} probe test images have no boll count and {reason}; "
+                  "they are drawn grey in the boll-count PCA (skipped if no image has a count).")
+    return counts, " + ".join(sources) or "no counts"
 
 
 def run_all(pretrain_cfg: PretrainConfig, detection_cfg: Optional[DetectionEvalConfig] = None,
@@ -325,10 +514,15 @@ def run_all(pretrain_cfg: PretrainConfig, detection_cfg: Optional[DetectionEvalC
     -------
     dict
         ``checkpoint``, ``history`` and, when run, ``detection`` and
-        ``probe`` summaries.
+        ``probe`` summaries. When both evaluations run and ``probe_cfg.count_weights``
+        is unset, the fine-tuned LeJEPA detector counts bolls for the probe's
+        boll-count PCA.
     """
     checkpoint, history = run_pretraining(pretrain_cfg)
     results: Dict[str, object] = {"checkpoint": checkpoint, "history": history}
+    if probe_cfg is not None and detection_cfg is not None and probe_cfg.count_weights is None:
+        # Count bolls in unlabelled plot-status images with the fine-tuned LeJEPA detector.
+        probe_cfg.count_weights = detection_cfg.runs_dir / "lejepa" / "weights" / "best.pt"
     for key, cfg, runner in (("detection", detection_cfg, run_detection_evaluation),
                              ("probe", probe_cfg, run_probe_evaluation)):
         if cfg is not None:

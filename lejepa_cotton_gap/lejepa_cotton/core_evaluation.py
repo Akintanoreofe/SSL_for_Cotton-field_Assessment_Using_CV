@@ -1299,8 +1299,92 @@ def load_label_annotations(annotation_path: Path) -> Dict[str, str]:
     return {Path(str(name)).name: str(label) for name, label in records if name is not None and label is not None}
 
 
+BOLL_COUNT_KEYS = ("boll_count", "num_bolls", "n_bolls", "bolls", "count")
+
+
+def load_count_annotations(annotation_path: Path) -> Dict[str, int]:
+    """Read optional per-image boll counts from a JSON annotation file.
+
+    Counts are taken from record keys listed in :data:`BOLL_COUNT_KEYS`
+    (e.g. ``{"img.jpg": {"label": "in_plot", "boll_count": 12}}`` or
+    ``[{"file_name": "img.jpg", "label": "in_plot", "num_bolls": 12}]``).
+    Records without a count are skipped.
+
+    Parameters
+    ----------
+    annotation_path : pathlib.Path
+        JSON annotation file.
+
+    Returns
+    -------
+    dict of str to int
+        Image file name (without folders) to boll count.
+    """
+    data = json.loads(Path(annotation_path).read_text())
+    if isinstance(data, dict):
+        records = [(name, first_present(value, BOLL_COUNT_KEYS)) for name, value in data.items()
+                   if isinstance(value, dict)]
+    elif isinstance(data, list):
+        records = [(first_present(r, ANNOTATION_NAME_KEYS), first_present(r, BOLL_COUNT_KEYS))
+                   for r in data if isinstance(r, dict)]
+    else:
+        return {}
+    counts = {}
+    for name, value in records:
+        try:
+            if name is not None and value is not None:
+                counts[Path(str(name)).name] = int(value)
+        except (TypeError, ValueError):
+            continue
+    return counts
+
+
+def count_label_boxes(label_path: Path) -> int:
+    """Number of objects in a YOLO label file (one non-empty line per box).
+
+    Parameters
+    ----------
+    label_path : pathlib.Path
+        YOLO ``.txt`` label file.
+
+    Returns
+    -------
+    int
+        Box count.
+    """
+    return sum(1 for line in Path(label_path).read_text().splitlines() if line.strip())
+
+
+def label_file_counts(image_paths: Sequence[Path], search_dir: Path) -> Dict[Path, int]:
+    """Boll counts from YOLO label files that share an image's file stem.
+
+    Parameters
+    ----------
+    image_paths : sequence of pathlib.Path
+        Images to count.
+    search_dir : pathlib.Path
+        Folder searched recursively for ``.txt`` label files.
+
+    Returns
+    -------
+    dict of pathlib.Path to int
+        Count for every image whose stem matches exactly one label file.
+    """
+    by_stem: Dict[str, List[Path]] = {}
+    for path in Path(search_dir).rglob("*.txt"):
+        by_stem.setdefault(path.stem, []).append(path)
+    return {image: count_label_boxes(by_stem[image.stem][0]) for image in image_paths
+            if len(by_stem.get(image.stem, [])) == 1}
+
+
 class PlotStatusDataset(Dataset):
     """Images with one class label each, read from a JSON annotation file.
+
+    Every sample also carries a ``condition`` (e.g. ``"foliated"`` or
+    ``"defoliated"``) and, when known, a boll count (``NaN`` otherwise). Counts
+    come from a count field in the annotation file (:data:`BOLL_COUNT_KEYS`) or,
+    failing that, from a YOLO label file with the same stem inside
+    ``image_dir``.
 
     Parameters
     ----------
@@ -1312,10 +1396,13 @@ class PlotStatusDataset(Dataset):
         Class name to class index (matched with :func:`normalize_label`).
     transform : callable
         Transform applied to each PIL image.
+    condition : str, default="all"
+        Name of the field condition this dataset represents.
     """
 
     def __init__(self, image_dir: Path, annotation_path: Optional[Path], label_mapping: Dict[str, int],
-                 transform) -> None:
+                 transform, condition: str = "all") -> None:
+        image_dir = Path(image_dir)
         annotation_path = Path(annotation_path) if annotation_path else find_annotation_file(image_dir)
         annotations = {name: normalize_label(label) for name, label in load_label_annotations(annotation_path).items()}
         mapping = {normalize_label(name): index for name, index in label_mapping.items()}
@@ -1328,8 +1415,16 @@ class PlotStatusDataset(Dataset):
                 f"No annotated images found: {len(images)} images in {image_dir}, {len(annotations)} "
                 f"annotations in {annotation_path.name}, labels found {sorted(set(annotations.values()))}, "
                 f"expected {sorted(mapping)}.")
-        print(f"Plot status data: {len(self.samples)} labelled images of {len(images)} "
-              f"(annotations: {annotation_path.name}), class counts {dict(Counter(self.targets))}.")
+        self.conditions = [str(condition)] * len(self.samples)
+        json_counts = load_count_annotations(annotation_path)
+        paths = [path for path, _ in self.samples]
+        txt_counts = label_file_counts([p for p in paths if p.name not in json_counts], image_dir)
+        self.boll_counts = [float(json_counts[p.name]) if p.name in json_counts
+                            else float(txt_counts.get(p, np.nan)) for p in paths]
+        known = int(np.isfinite(self.boll_counts).sum())
+        print(f"Plot status data [{condition}]: {len(self.samples)} labelled images of {len(images)} "
+              f"(annotations: {annotation_path.name}), class counts {dict(Counter(self.targets))}, "
+              f"boll counts known for {known}.")
 
     @property
     def targets(self) -> List[int]:
@@ -1366,19 +1461,216 @@ class PlotStatusDataset(Dataset):
 
 
 @dataclass
-class ProbeEvalConfig:
-    """Settings for comparing variants with a frozen-backbone linear probe.
+class ProbeDatasetSpec:
+    """One plot-status dataset and the field condition it represents.
 
     Parameters
     ----------
+    condition : str
+        Condition name, e.g. ``"foliated"`` or ``"defoliated"``.
     image_dir : str or pathlib.Path
-        Folder with plot-status images (searched recursively).
-    output_dir : str or pathlib.Path
-        Folder for histories, metrics and plots.
-    weights : WeightSources
-        Initial-weight locations.
+        Folder with the images (searched recursively).
     annotation_path : str, pathlib.Path or None, default=None
         JSON annotation file; ``None`` finds it inside ``image_dir``.
+    """
+
+    condition: str
+    image_dir: Path
+    annotation_path: Optional[Path] = None
+
+    def __post_init__(self) -> None:
+        self.condition = str(self.condition)
+        self.image_dir = Path(self.image_dir)
+        self.annotation_path = Path(self.annotation_path) if self.annotation_path else None
+
+
+class MultiSourcePlotStatusDataset(Dataset):
+    """Several :class:`PlotStatusDataset` folders (one per condition) as one dataset.
+
+    Parameters
+    ----------
+    specs : sequence of ProbeDatasetSpec
+        Datasets to combine; condition names must be unique.
+    label_mapping : dict of str to int
+        Class name to class index, shared by every dataset.
+    transform : callable
+        Transform applied to each PIL image.
+    """
+
+    def __init__(self, specs: Sequence[ProbeDatasetSpec], label_mapping: Dict[str, int], transform) -> None:
+        names = [spec.condition for spec in specs]
+        if not names or len(set(names)) != len(names):
+            raise ValueError(f"Expected one dataset per unique condition, got {names}.")
+        self.parts = [PlotStatusDataset(spec.image_dir, spec.annotation_path, label_mapping, transform,
+                                        condition=spec.condition) for spec in specs]
+        self.transform = transform
+        self.samples = [s for part in self.parts for s in part.samples]
+        self.conditions = [c for part in self.parts for c in part.conditions]
+        self.boll_counts = [n for part in self.parts for n in part.boll_counts]
+        if len(self.parts) > 1:
+            print(f"Combined plot status data: {len(self.samples)} images, "
+                  f"per condition {dict(Counter(self.conditions))}.")
+
+    @property
+    def targets(self) -> List[int]:
+        """list of int : Class index of every sample."""
+        return [label for _, label in self.samples]
+
+    @property
+    def condition_names(self) -> List[str]:
+        """list of str : Condition names in dataset order."""
+        return [part.conditions[0] for part in self.parts]
+
+    def __len__(self) -> int:
+        """Return the number of annotated images over all conditions."""
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int]:
+        """Load one image and its class index (see :meth:`PlotStatusDataset.__getitem__`)."""
+        path, label = self.samples[idx]
+        return self.transform(load_rgb(path)), label
+
+
+def subset_metadata(loader: DataLoader) -> Dict[str, np.ndarray]:
+    """Paths, conditions and boll counts of the samples behind a probe loader, in loader order.
+
+    Parameters
+    ----------
+    loader : torch.utils.data.DataLoader
+        Unshuffled loader over a ``Subset`` of a plot-status dataset (or the dataset itself).
+
+    Returns
+    -------
+    dict of str to numpy.ndarray
+        ``paths``, ``conditions`` and ``boll_counts`` (``NaN`` where unknown).
+    """
+    dataset = loader.dataset
+    indices = list(dataset.indices) if isinstance(dataset, Subset) else list(range(len(dataset)))
+    base = dataset.dataset if isinstance(dataset, Subset) else dataset
+    conditions = getattr(base, "conditions", ["all"] * len(base))
+    counts = getattr(base, "boll_counts", [np.nan] * len(base))
+    return {
+        "paths": np.asarray([str(base.samples[i][0]) for i in indices]),
+        "conditions": np.asarray([conditions[i] for i in indices]),
+        "boll_counts": np.asarray([counts[i] for i in indices], dtype=float),
+    }
+
+
+def detector_boll_counts(weights: Path, image_paths: Sequence[Path], image_size: int, conf: float = 0.25,
+                         device: Optional[str] = None, batch: int = 16, max_det: int = 1000) -> np.ndarray:
+    """Count bolls per image with a fine-tuned detector.
+
+    Parameters
+    ----------
+    weights : pathlib.Path
+        Ultralytics detector weights (e.g. the fine-tuned LeJEPA ``best.pt``).
+    image_paths : sequence of pathlib.Path
+        Images to count.
+    image_size : int
+        Inference size.
+    conf : float, default=0.25
+        Confidence threshold.
+    device : str or None, default=None
+        Ultralytics device string; ``None`` selects automatically.
+    batch : int, default=16
+        Images per prediction call.
+    max_det : int, default=1000
+        Maximum detections per image.
+
+    Returns
+    -------
+    numpy.ndarray
+        Predicted box count per image.
+    """
+    model = YOLO(str(weights))
+    device = device or ultralytics_device(select_device(None))
+    counts: List[float] = []
+    paths = [str(p) for p in image_paths]
+    for start in range(0, len(paths), batch):
+        results = model.predict(paths[start:start + batch], imgsz=image_size, conf=conf, device=device,
+                                max_det=max_det, verbose=False)
+        counts.extend(float(len(r.boxes)) for r in results)
+    return np.asarray(counts, dtype=float)
+
+
+def stratify_keys(targets: np.ndarray, conditions: np.ndarray) -> np.ndarray:
+    """Stratification key for probe splits: class x condition when every stratum allows it.
+
+    Parameters
+    ----------
+    targets : numpy.ndarray
+        Class index per sample.
+    conditions : numpy.ndarray
+        Condition name per sample.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``"<class>|<condition>"`` keys if every combination has at least two
+        samples, otherwise the class indices.
+    """
+    keys = np.asarray([f"{t}|{c}" for t, c in zip(targets, conditions)])
+    if len(set(conditions)) > 1 and min(Counter(keys).values()) >= 2:
+        return keys
+    return np.asarray(targets)
+
+
+def normalize_dataset_specs(datasets) -> List[ProbeDatasetSpec]:
+    """Convert the accepted ``datasets`` forms into :class:`ProbeDatasetSpec` objects.
+
+    Parameters
+    ----------
+    datasets : dict, sequence of ProbeDatasetSpec or sequence of tuple
+        ``{condition: dir}``, ``{condition: (dir, annotation)}``, specs or
+        ``(condition, dir[, annotation])`` tuples.
+
+    Returns
+    -------
+    list of ProbeDatasetSpec
+        One spec per condition.
+    """
+    items = datasets.items() if isinstance(datasets, dict) else datasets
+    specs = []
+    for item in items:
+        if isinstance(item, ProbeDatasetSpec):
+            specs.append(item)
+            continue
+        condition, value = item[0], item[1:]
+        if len(value) == 1 and isinstance(value[0], (tuple, list)):
+            value = tuple(value[0])
+        specs.append(ProbeDatasetSpec(condition, *value))
+    return specs
+
+
+@dataclass
+class ProbeEvalConfig:
+    """Settings for comparing variants with a frozen-backbone linear probe.
+
+    Use either ``image_dir`` (one dataset) or ``datasets`` (one dataset per
+    field condition, e.g. foliated and defoliated, which are pooled for the
+    probe and also scored separately). :func:`lejepa_cotton.prompts.prompt_classification_datasets`
+    asks for the two folders interactively.
+
+    Parameters
+    ----------
+    image_dir : str, pathlib.Path or None
+        Folder with plot-status images (searched recursively); ignored when
+        ``datasets`` is given.
+    output_dir : str or pathlib.Path
+        Folder for histories, metrics and plots (required).
+    weights : WeightSources
+        Initial-weight locations (required).
+    annotation_path : str, pathlib.Path or None, default=None
+        JSON annotation file; ``None`` finds it inside ``image_dir``.
+    datasets : sequence of ProbeDatasetSpec, dict or tuple, or None, default=None
+        Datasets per condition. Accepts :class:`ProbeDatasetSpec` objects,
+        ``{"foliated": dir, "defoliated": dir}`` or ``(condition, dir[, annotation])`` tuples.
+    count_weights : str, pathlib.Path or None, default=None
+        Detector weights used to count bolls for the boll-count PCA when an
+        image has no count in its annotations or YOLO label file; skipped
+        (with a warning) when the file does not exist yet.
+    count_conf : float, default=0.25
+        Confidence threshold for those detector counts.
     label_mapping : dict of str to int
         String label to class index.
     variants : tuple of str, default=("lejepa", "coco")
@@ -1415,10 +1707,13 @@ class ProbeEvalConfig:
         Torch device string; ``None`` selects automatically.
     """
 
-    image_dir: Path
-    output_dir: Path
-    weights: WeightSources
+    image_dir: Optional[Path] = None
+    output_dir: Optional[Path] = None
+    weights: Optional[WeightSources] = None
     annotation_path: Optional[Path] = None
+    datasets: Optional[Sequence[ProbeDatasetSpec]] = None
+    count_weights: Optional[Path] = None
+    count_conf: float = 0.25
     label_mapping: Dict[str, int] = field(
         default_factory=lambda: {"headland": 0, "between_plots": 1, "in_plot": 2})
     variants: Tuple[str, ...] = ("lejepa", "coco")
@@ -1438,10 +1733,23 @@ class ProbeEvalConfig:
     device: Optional[str] = None
 
     def __post_init__(self) -> None:
-        self.image_dir = Path(self.image_dir)
+        if self.output_dir is None or self.weights is None:
+            raise ValueError("ProbeEvalConfig needs output_dir and weights.")
+        self.datasets = normalize_dataset_specs(self.datasets) if self.datasets else None
+        if self.datasets is None and self.image_dir is None:
+            raise ValueError("Give image_dir or datasets (e.g. foliated and defoliated folders).")
+        self.image_dir = Path(self.image_dir) if self.image_dir is not None else None
         self.annotation_path = Path(self.annotation_path) if self.annotation_path else None
+        self.count_weights = Path(self.count_weights) if self.count_weights else None
         self.output_dir = Path(self.output_dir)
         self.variants = tuple(validate_variant(v) for v in self.variants)
+
+    @property
+    def sources(self) -> List[ProbeDatasetSpec]:
+        """list of ProbeDatasetSpec : Datasets to load (``image_dir`` becomes a single ``"all"`` source)."""
+        if self.datasets:
+            return list(self.datasets)
+        return [ProbeDatasetSpec("all", self.image_dir, self.annotation_path)]
 
     @property
     def class_names(self) -> List[str]:
@@ -1456,9 +1764,10 @@ class ProbeEvalConfig:
 
 
 def build_probe_loaders(cfg: ProbeEvalConfig) -> Tuple[DataLoader, DataLoader]:
-    """Load the plot-status dataset, split it, and cap the training set.
+    """Load the plot-status dataset(s), split, and cap the training set.
 
-    The test split is fixed by ``cfg.test_ratio`` and ``cfg.seed``; the
+    With several datasets (e.g. foliated and defoliated) the images are pooled
+    and the splits are stratified by class and condition. The test split is fixed by ``cfg.test_ratio`` and ``cfg.seed``; the
     training split is then reduced to ``cfg.max_train_images`` with the class
     proportions preserved.
 
@@ -1474,16 +1783,20 @@ def build_probe_loaders(cfg: ProbeEvalConfig) -> Tuple[DataLoader, DataLoader]:
     test_loader : torch.utils.data.DataLoader
         Ordered test loader.
     """
-    dataset = PlotStatusDataset(cfg.image_dir, cfg.annotation_path, cfg.label_mapping,
-                                build_eval_transform(cfg.image_size))
+    dataset = MultiSourcePlotStatusDataset(cfg.sources, cfg.label_mapping, build_eval_transform(cfg.image_size))
     targets = np.asarray(dataset.targets)
+    conditions = np.asarray(dataset.conditions)
     train_idx, test_idx = train_test_split(np.arange(len(dataset)), test_size=cfg.test_ratio,
-                                           stratify=targets, random_state=cfg.seed)
+                                           stratify=stratify_keys(targets, conditions), random_state=cfg.seed)
     available = len(train_idx)
     if cfg.max_train_images is not None and available > cfg.max_train_images:
         train_idx, _ = train_test_split(train_idx, train_size=cfg.max_train_images,
-                                        stratify=targets[train_idx], random_state=cfg.seed)
+                                        stratify=stratify_keys(targets[train_idx], conditions[train_idx]),
+                                        random_state=cfg.seed)
     print(f"Probe split: {len(train_idx)} train (of {available} available) | {len(test_idx)} test")
+    if len(dataset.parts) > 1:
+        print(f"  train per condition {dict(Counter(conditions[train_idx]))} | "
+              f"test per condition {dict(Counter(conditions[test_idx]))}")
     train_loader = DataLoader(Subset(dataset, train_idx), batch_size=cfg.batch_size, shuffle=True,
                               num_workers=cfg.num_workers)
     test_loader = DataLoader(Subset(dataset, test_idx), batch_size=cfg.batch_size, shuffle=False,
@@ -1796,3 +2109,85 @@ def extract_embeddings(model: nn.Module, loader: DataLoader,
         labels.append(np.asarray(targets))
     model.train(was_training)
     return np.concatenate(features), np.concatenate(labels)
+
+class BackboneEmbedder(nn.Module):
+    """Frozen backbone exposing ``embed`` = concatenated GAP vectors of selected scales.
+
+    Parameters
+    ----------
+    backbone : YOLOv8MultiScaleBackbone
+        Backbone to embed with (kept in eval mode, no gradients).
+    scales : sequence of str, default=("P3", "P4", "P5")
+        Scales whose pooled vectors are concatenated.
+    """
+
+    def __init__(self, backbone: YOLOv8MultiScaleBackbone, scales: Sequence[str] = ("P3", "P4", "P5")) -> None:
+        super().__init__()
+        self.backbone = backbone.requires_grad_(False)
+        self.scales = tuple(scales)
+        self.eval()
+
+    def train(self, mode: bool = True) -> "BackboneEmbedder":
+        """Keep the backbone (BatchNorm statistics) in eval mode whatever ``mode`` is."""
+        super().train(mode)
+        self.backbone.eval()
+        return self
+
+    @torch.no_grad()
+    def embed(self, images: torch.Tensor) -> torch.Tensor:
+        """Concatenated GAP features of shape ``(N, sum_of_channels)``."""
+        pooled = self.backbone.forward_pooled(images)
+        return torch.cat([pooled[s] for s in self.scales], dim=1)
+
+
+class CountedImageDataset(Dataset):
+    """Images paired with a numeric value (e.g. boll count) for embedding plots.
+
+    Parameters
+    ----------
+    image_paths : sequence of pathlib.Path
+        Images.
+    values : sequence of float
+        One value per image.
+    transform : callable
+        Transform applied to each PIL image.
+    """
+
+    def __init__(self, image_paths: Sequence[Path], values: Sequence[float], transform) -> None:
+        if len(image_paths) != len(values):
+            raise ValueError("image_paths and values must have the same length.")
+        self.image_paths = [Path(p) for p in image_paths]
+        self.values = [float(v) for v in values]
+        self.transform = transform
+
+    def __len__(self) -> int:
+        """Return the number of images."""
+        return len(self.image_paths)
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, float]:
+        """Load one image and its value."""
+        return self.transform(load_rgb(self.image_paths[idx])), self.values[idx]
+
+
+def detection_split_counts(split_dir: Path, split: str) -> Tuple[List[Path], np.ndarray]:
+    """Images of a prepared detection split and their ground-truth boll counts.
+
+    Parameters
+    ----------
+    split_dir : pathlib.Path
+        Folder written by :func:`prepare_detection_split`.
+    split : str
+        ``"train"``, ``"val"`` or ``"test"``.
+
+    Returns
+    -------
+    image_paths : list of pathlib.Path
+        Images of the split.
+    counts : numpy.ndarray
+        Number of label boxes per image (0 when the label file is missing).
+    """
+    image_dir, label_dir = Path(split_dir) / "images" / split, Path(split_dir) / "labels" / split
+    images = list_images(image_dir)
+    counts = [count_label_boxes(label_dir / f"{p.stem}.txt") if (label_dir / f"{p.stem}.txt").exists() else 0
+              for p in images]
+    return images, np.asarray(counts, dtype=float)

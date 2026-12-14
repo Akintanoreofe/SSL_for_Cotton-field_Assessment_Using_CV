@@ -146,6 +146,104 @@ def save_pca_3d(features: np.ndarray, labels: Optional[Sequence[str]], title: st
     return out_path
 
 
+def save_pca_2d_values(features: np.ndarray, values: Sequence[float], title: str, out_path: Path,
+                       colorbar_title: str = "bolls per image", cmap: str = "viridis") -> Path:
+    """Static 2-D PCA scatter coloured by a numeric value (e.g. boll count).
+
+    The PCA is fitted on every row; rows whose value is ``NaN`` are drawn in
+    grey as "unknown".
+
+    Parameters
+    ----------
+    features : numpy.ndarray
+        Shape ``(N, D)``.
+    values : sequence of float
+        Value per row (``NaN`` = unknown).
+    title : str
+        Figure title.
+    out_path : pathlib.Path
+        Destination ``.png``.
+    colorbar_title : str, default="bolls per image"
+        Colour-bar label.
+    cmap : str, default="viridis"
+        Matplotlib colour map.
+
+    Returns
+    -------
+    pathlib.Path
+        The written file.
+    """
+    coords, explained = pca_project(features, 2)
+    values = np.asarray(values, dtype=float)
+    known = np.isfinite(values)
+    fig, ax = plt.subplots(figsize=(7.5, 6))
+    if (~known).any():
+        ax.scatter(coords[~known, 0], coords[~known, 1], s=14, c="lightgrey", alpha=0.6,
+                   label=f"unknown ({int((~known).sum())})")
+        ax.legend(loc="best")
+    if known.any():
+        order = np.argsort(values[known])  # draw high counts on top
+        points = ax.scatter(coords[known][order, 0], coords[known][order, 1], c=values[known][order], cmap=cmap,
+                            s=20, alpha=0.85, edgecolors="none")
+        fig.colorbar(points, ax=ax, label=colorbar_title)
+    ax.set(title=title, xlabel=f"PC1 ({explained[0]:.1f}%)", ylabel=f"PC2 ({explained[1]:.1f}%)")
+    ax.grid(True, linestyle="--", alpha=0.4)
+    return save_figure(fig, out_path)
+
+
+def save_pca_3d_values(features: np.ndarray, values: Sequence[float], title: str, out_path: Path,
+                       colorbar_title: str = "bolls per image", hover: Optional[Sequence[str]] = None) -> Path:
+    """Interactive 3-D PCA scatter (HTML) coloured by a numeric value (e.g. boll count).
+
+    Parameters
+    ----------
+    features : numpy.ndarray
+        Shape ``(N, D)``.
+    values : sequence of float
+        Value per row (``NaN`` = unknown, drawn in grey).
+    title : str
+        Figure title.
+    out_path : pathlib.Path
+        Destination ``.html``.
+    colorbar_title : str, default="bolls per image"
+        Colour-bar label.
+    hover : sequence of str or None, default=None
+        Extra hover text per row (e.g. image file names).
+
+    Returns
+    -------
+    pathlib.Path
+        The written file.
+    """
+    import plotly.graph_objects as go
+
+    coords, explained = pca_project(features, 3)
+    values = np.asarray(values, dtype=float)
+    hover = np.asarray(hover if hover is not None else [""] * len(coords)).astype(str)
+    known = np.isfinite(values)
+    fig = go.Figure()
+    if (~known).any():
+        fig.add_trace(go.Scatter3d(
+            x=coords[~known, 0], y=coords[~known, 1], z=coords[~known, 2], mode="markers", name="unknown",
+            text=hover[~known], marker={"size": 3, "color": "lightgrey", "opacity": 0.6}))
+    if known.any():
+        fig.add_trace(go.Scatter3d(
+            x=coords[known, 0], y=coords[known, 1], z=coords[known, 2], mode="markers", name=colorbar_title,
+            text=[f"{h}<br>{colorbar_title}: {v:g}" for h, v in zip(hover[known], values[known])],
+            hoverinfo="text",
+            marker={"size": 3, "color": values[known], "colorscale": "Viridis", "opacity": 0.85,
+                    "colorbar": {"title": colorbar_title}}))
+    fig.update_layout(
+        title=f"{title}<br><sup>Variance: " + ", ".join(f"PC{i + 1}={v:.1f}%" for i, v in enumerate(explained))
+              + "</sup>",
+        scene={"xaxis_title": "PC1", "yaxis_title": "PC2", "zaxis_title": "PC3"},
+        margin={"l": 0, "r": 0, "t": 50, "b": 0}, showlegend=bool((~known).any()))
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.write_html(str(out_path), include_plotlyjs="cdn")
+    return out_path
+
+
 def save_pretraining_loss_curves(history: pd.DataFrame, out_path: Path) -> Path:
     """Plot the total, prediction and SIGReg losses of pretraining.
 

@@ -14,12 +14,16 @@ visualization
     detection overlays.
 pipeline
     Runners that combine the three modules end to end.
+prompts
+    Interactive prompts for the foliated and defoliated plot-status datasets.
 """
 
 from .core_evaluation import (
     VARIANTS,
     DetectionEvalConfig,
     LinearProbe,
+    MultiSourcePlotStatusDataset,
+    ProbeDatasetSpec,
     ProbeEvalConfig,
     WeightSources,
     build_backbone_for_variant,
@@ -57,11 +61,13 @@ from .analysis import OverlapConfig, overlap_comparison, run_final_report, train
 from .pipeline import (
     run_all,
     run_detection_evaluation,
+    run_detection_pca,
     run_pretraining,
     run_probe_evaluation,
     run_probe_roc,
 )
 from .predict_video import predict_video
+from .prompts import prompt_classification_datasets
 from .tuning import (
     RECOMMENDED_PARAMS,
     TuningConfig,
@@ -85,7 +91,11 @@ __all__ = [
     "GeMConfig",
     "LinearProbe",
     "PretrainConfig",
+    "MultiSourcePlotStatusDataset",
+    "ProbeDatasetSpec",
     "ProbeEvalConfig",
+    "prompt_classification_datasets",
+    "run_detection_pca",
     "RandomRotationReflect",
     "RotationConfig",
     "SIGReg",
