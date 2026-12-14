@@ -7,12 +7,16 @@ builds configurations and calls package functions; all logic lives in
 
 from pathlib import Path
 
-from lejepa_cotton import DetectionEvalConfig, PretrainConfig, ProbeEvalConfig, WeightSources, run_all
+from lejepa_cotton import (
+    DetectionEvalConfig, PretrainConfig, ProbeEvalConfig, WeightSources, prompt_classification_datasets, run_all,
+)
 
 # ---- Paths (the only place directories are defined) ------------------------
 MULTI_CAMERA_ROOT = Path("/Users/akintanoreofeoluwa/Downloads/LeJEPA _pretrainining_multi_camera_boll/mars_multi_camera_boll")
 DETECTION_DATA = Path("image_dataset")
-PLOT_STATUS_DIR = Path("Plot Status")
+# Plot-status datasets: None = ask for the folder when the script starts.
+FOLIATED_DIR = None
+DEFOLIATED_DIR = None
 OUTPUT_ROOT = Path("outputs")
 
 if __name__ == "__main__":
@@ -37,8 +41,7 @@ if __name__ == "__main__":
         device="cpu",
     )
     probe_cfg = ProbeEvalConfig(
-        image_dir=PLOT_STATUS_DIR,
-        annotation_path=PLOT_STATUS_DIR / "annotations.json",
+        datasets=prompt_classification_datasets({"foliated": FOLIATED_DIR, "defoliated": DEFOLIATED_DIR}),
         output_dir=OUTPUT_ROOT / "plot_status_probe",
         weights=weights,
         variants=("lejepa", "coco"),

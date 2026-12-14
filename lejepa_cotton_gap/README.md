@@ -18,7 +18,8 @@ lejepa_cotton_gap/
     ├── core_pretraining.py          # data, encoder, loss, training, checkpoints
     ├── core_evaluation.py           # detection fine-tuning + linear probe
     ├── visualization.py             # every plot
-    └── pipeline.py                  # runners that wire the three modules together
+    ├── pipeline.py                  # runners that wire the three modules together
+    └── prompts.py                   # asks for the foliated / defoliated plot-status folders
 ```
 
 Each module has one job, and shared helpers are defined once and imported. For example, `load_rgb`, `list_images` and `build_eval_transform` live in `core_pretraining`. `read_yolo_labels` and `extract_embeddings` live in `core_evaluation`. No core module contains a hard-coded directory: paths only enter through the config dataclasses, which are filled in by the notebook or `run_pipeline.py`.
@@ -80,6 +81,11 @@ The default comparison is `("lejepa", "coco")`. In detection, `coco` also brings
 
 1. **Detection fine-tuning** (`run_detection_evaluation`). The pipeline builds one reproducible train/val split, fine-tunes every variant with identical hyper-parameters, and reports precision, recall, AP50, AP50-95 and AP75. Validation uses Ultralytics' default low confidence threshold so that AP is computed over the whole precision–recall curve. The `conf` setting only affects the drawn overlays.
 2. **Linear probe** (`run_probe_evaluation`). The backbone is frozen, and its BatchNorm layers are kept in eval mode. A linear layer is trained on the concatenated P3/P4/P5 GAP vectors using a stratified split, and the pipeline reports accuracy, macro-F1 and a confusion matrix. Model selection uses the lowest test loss, which mirrors the original protocol. Use a separate validation split if you need an unbiased estimate.
+
+   The probe takes two datasets, **foliated** and **defoliated** plots (`ProbeEvalConfig(datasets=...)`). They are pooled, split with stratification by class and condition, and scored overall and per condition (`accuracy_<condition>`, `macro_f1_<condition>` in `probe_summary.csv`, plus `confusion_<variant>_<condition>.png`). `prompt_classification_datasets()` asks for both folders when the notebook or `run_pipeline.py` starts; set `FOLIATED_DIR` / `DEFOLIATED_DIR` to skip the prompt. A single `image_dir` still works.
+3. **PCA coloured by boll count.** Both tasks write a 2-D PCA (`pca2d_bolls_*.png`) and an interactive 3-D PCA (`pca3d_bolls_*.html`) of the backbone GAP features, coloured by the number of bolls in each image (images without a count appear in grey).
+   - *Detection* (`run_detection_pca`, also run at the end of `run_detection_evaluation`): uses the held-out test split (or validation), counts = labelled boxes. It plots each variant's backbone before fine-tuning and each fine-tuned detector in `runs/` after fine-tuning.
+   - *Classification*: uses the probe test images. Counts come from a count field in the annotations (`boll_count`, `num_bolls`, `n_bolls`, `bolls` or `count`), else from a YOLO label `.txt` with the image's name, else from the fine-tuned detector given as `count_weights` (in `run_all` the fine-tuned LeJEPA detector is used by default). The counts used are saved in `probe_test_images.csv`. The probe also writes `pca*_condition_*` plots coloured by foliated/defoliated.
 
 ## Usage
 
@@ -182,10 +188,12 @@ outputs/
 │   ├── split_dataset/  init_weights/  runs/<variant>/
 │   ├── detection_summary.csv
 │   ├── overlays/<variant>/            # green = GT, red = prediction
-│   └── plots/{detection_metrics.png, detection_curves.png}
+│   └── plots/{detection_metrics.png, detection_curves.png,
+│              pca_bolls/{pca2d_bolls_<run>.png, pca3d_bolls_<run>.html}}
 └── plot_status_probe/
-    ├── probe_summary.csv, probe_history_<variant>.csv
-    └── plots/{probe_metrics.png, probe_loss_curves.png, confusion_*.png, pca2d_*.png, pca3d_*.html}
+    ├── probe_summary.csv, probe_history_<variant>.csv, probe_test_images.csv
+    └── plots/{probe_metrics.png, probe_loss_curves.png, confusion_*.png, pca2d_*.png, pca3d_*.html,
+               pca2d_bolls_*.png, pca3d_bolls_*.html, pca2d_condition_*.png, pca3d_condition_*.html}
 ```
 
 ## Data expectations
@@ -197,6 +205,6 @@ outputs/
   - labels next to their images.
 
   Images without boxes are skipped. Byte-identical images that appear in several sub-datasets are kept once. Split files are renamed `<subfolder>__<name>` so equal file names from different sub-datasets never overwrite each other. Stray list files (`014.txt`) and `.yaml` files in the root are ignored. Set `split_by="folder"` to keep each sub-dataset wholly in train or validation. Keep `output_dir` outside the dataset folder.
-- **Plot status:** a folder with the images and a JSON annotation file, found automatically (`annotations.json` if present, otherwise the only `.json`). Accepted shapes: `{"img.jpg": "in_plot"}`, `{"img.jpg": {"label": "in_plot"}}`, or a list of `{"file_name": ..., "label": ...}` records. Labels are matched case-insensitively, with spaces or hyphens treated as underscores.
+- **Plot status:** two folders, one with foliated and one with defoliated plots, each holding images and a JSON annotation file. Each folder's annotation file is found automatically (`annotations.json` if present, otherwise the only `.json`). Accepted shapes: `{"img.jpg": "in_plot"}`, `{"img.jpg": {"label": "in_plot"}}`, or a list of `{"file_name": ..., "label": ...}` records. Labels are matched case-insensitively, with spaces or hyphens treated as underscores. To supply boll counts for the PCA, add a `boll_count` field to each record or put YOLO label files with the same names in the folder.
 
-Run `find_labeled_pairs(DETECTION_DATA)` and `PlotStatusDataset(PLOT_STATUS_DIR, None, label_mapping, transform=None)` to check both datasets in seconds before training.
+Run `find_labeled_pairs(DETECTION_DATA)` and `PlotStatusDataset(FOLIATED_DIR, None, label_mapping, transform=None)` (and the same for `DEFOLIATED_DIR`) to check both datasets in seconds before training.
