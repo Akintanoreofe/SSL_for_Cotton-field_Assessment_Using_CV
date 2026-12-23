@@ -74,7 +74,7 @@ def pca_project(features: np.ndarray, n_components: int, seed: int = 0) -> Tuple
 
 
 def save_pca_2d(features: np.ndarray, labels: Optional[Sequence[str]], title: str, out_path: Path,
-                legend_title: str = "label") -> Path:
+                legend_title: str = "label", label_order: Optional[Sequence[str]] = None) -> Path:
     """Static 2-D PCA scatter coloured by label.
 
     Parameters
@@ -89,6 +89,9 @@ def save_pca_2d(features: np.ndarray, labels: Optional[Sequence[str]], title: st
         Destination ``.png``.
     legend_title : str, default="label"
         Legend heading.
+    label_order : sequence of str or None, default=None
+        All possible group names. Fixes the colour of each group, so plots of
+        different datasets stay comparable even when a group is absent.
 
     Returns
     -------
@@ -98,9 +101,10 @@ def save_pca_2d(features: np.ndarray, labels: Optional[Sequence[str]], title: st
     coords, explained = pca_project(features, 2)
     labels = np.asarray(labels if labels is not None else ["all"] * len(coords)).astype(str)
     fig, ax = plt.subplots(figsize=(7, 6))
-    for name in np.unique(labels):
+    for index, name in enumerate(label_order if label_order is not None else np.unique(labels)):
         mask = labels == name
-        ax.scatter(coords[mask, 0], coords[mask, 1], s=18, alpha=0.75, label=name)
+        if mask.any():
+            ax.scatter(coords[mask, 0], coords[mask, 1], s=18, alpha=0.75, label=name, color=f"C{index % 10}")
     ax.set(title=title, xlabel=f"PC1 ({explained[0]:.1f}%)", ylabel=f"PC2 ({explained[1]:.1f}%)")
     ax.legend(title=legend_title)
     ax.grid(True, linestyle="--", alpha=0.4)
@@ -108,7 +112,7 @@ def save_pca_2d(features: np.ndarray, labels: Optional[Sequence[str]], title: st
 
 
 def save_pca_3d(features: np.ndarray, labels: Optional[Sequence[str]], title: str, out_path: Path,
-                legend_title: str = "label") -> Path:
+                legend_title: str = "label", label_order: Optional[Sequence[str]] = None) -> Path:
     """Interactive 3-D PCA scatter saved as HTML.
 
     Parameters
@@ -123,6 +127,8 @@ def save_pca_3d(features: np.ndarray, labels: Optional[Sequence[str]], title: st
         Destination ``.html``.
     legend_title : str, default="label"
         Legend heading.
+    label_order : sequence of str or None, default=None
+        All possible group names; fixes the colour of each group (see :func:`save_pca_2d`).
 
     Returns
     -------
@@ -133,8 +139,11 @@ def save_pca_3d(features: np.ndarray, labels: Optional[Sequence[str]], title: st
     frame = pd.DataFrame(coords, columns=["PC1", "PC2", "PC3"])
     if labels is not None:
         frame[legend_title] = np.asarray(labels).astype(str)
+    palette = px.colors.qualitative.D3
+    colors = {name: palette[i % len(palette)] for i, name in enumerate(label_order or [])}
     fig = px.scatter_3d(
         frame, x="PC1", y="PC2", z="PC3", color=legend_title if labels is not None else None, opacity=0.75,
+        color_discrete_map=colors, category_orders={legend_title: list(label_order or [])},
         title=f"{title}<br><sup>Variance: " + ", ".join(f"PC{i + 1}={v:.1f}%" for i, v in enumerate(explained))
               + "</sup>",
     )
@@ -147,7 +156,8 @@ def save_pca_3d(features: np.ndarray, labels: Optional[Sequence[str]], title: st
 
 
 def save_pca_2d_values(features: np.ndarray, values: Sequence[float], title: str, out_path: Path,
-                       colorbar_title: str = "bolls per image", cmap: str = "viridis") -> Path:
+                       colorbar_title: str = "bolls per image", cmap: str = "viridis",
+                       value_range: Optional[Tuple[float, float]] = None) -> Path:
     """Static 2-D PCA scatter coloured by a numeric value (e.g. boll count).
 
     The PCA is fitted on every row; rows whose value is ``NaN`` are drawn in
@@ -167,6 +177,8 @@ def save_pca_2d_values(features: np.ndarray, values: Sequence[float], title: str
         Colour-bar label.
     cmap : str, default="viridis"
         Matplotlib colour map.
+    value_range : tuple of float or None, default=None
+        Limits of the colour scale; ``None`` uses the range of ``values``.
 
     Returns
     -------
@@ -184,7 +196,9 @@ def save_pca_2d_values(features: np.ndarray, values: Sequence[float], title: str
     if known.any():
         order = np.argsort(values[known])  # draw high counts on top
         points = ax.scatter(coords[known][order, 0], coords[known][order, 1], c=values[known][order], cmap=cmap,
-                            s=20, alpha=0.85, edgecolors="none")
+                            s=20, alpha=0.85, edgecolors="none",
+                            vmin=value_range[0] if value_range else None,
+                            vmax=value_range[1] if value_range else None)
         fig.colorbar(points, ax=ax, label=colorbar_title)
     ax.set(title=title, xlabel=f"PC1 ({explained[0]:.1f}%)", ylabel=f"PC2 ({explained[1]:.1f}%)")
     ax.grid(True, linestyle="--", alpha=0.4)
@@ -192,7 +206,8 @@ def save_pca_2d_values(features: np.ndarray, values: Sequence[float], title: str
 
 
 def save_pca_3d_values(features: np.ndarray, values: Sequence[float], title: str, out_path: Path,
-                       colorbar_title: str = "bolls per image", hover: Optional[Sequence[str]] = None) -> Path:
+                       colorbar_title: str = "bolls per image", hover: Optional[Sequence[str]] = None,
+                       value_range: Optional[Tuple[float, float]] = None) -> Path:
     """Interactive 3-D PCA scatter (HTML) coloured by a numeric value (e.g. boll count).
 
     Parameters
@@ -209,6 +224,8 @@ def save_pca_3d_values(features: np.ndarray, values: Sequence[float], title: str
         Colour-bar label.
     hover : sequence of str or None, default=None
         Extra hover text per row (e.g. image file names).
+    value_range : tuple of float or None, default=None
+        Limits of the colour scale; ``None`` uses the range of ``values``.
 
     Returns
     -------
@@ -232,6 +249,8 @@ def save_pca_3d_values(features: np.ndarray, values: Sequence[float], title: str
             text=[f"{h}<br>{colorbar_title}: {v:g}" for h, v in zip(hover[known], values[known])],
             hoverinfo="text",
             marker={"size": 3, "color": values[known], "colorscale": "Viridis", "opacity": 0.85,
+                    "cmin": value_range[0] if value_range else None,
+                    "cmax": value_range[1] if value_range else None,
                     "colorbar": {"title": colorbar_title}}))
     fig.update_layout(
         title=f"{title}<br><sup>Variance: " + ", ".join(f"PC{i + 1}={v:.1f}%" for i, v in enumerate(explained))

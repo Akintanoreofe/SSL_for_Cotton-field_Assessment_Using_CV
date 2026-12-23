@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from functools import partial
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -300,7 +300,8 @@ def finetuned_detector_weights(cfg: DetectionEvalConfig) -> Dict[str, Path]:
 
 
 def save_count_pca(features: np.ndarray, counts: np.ndarray, title: str, plots_dir: Path, stem: str,
-                   hover: Optional[List[str]] = None) -> Tuple[Path, Path]:
+                   hover: Optional[List[str]] = None,
+                   value_range: Optional[Tuple[float, float]] = None) -> Tuple[Path, Path]:
     """Write the 2-D (PNG) and 3-D (HTML) PCA plots coloured by boll count.
 
     Parameters
@@ -317,14 +318,95 @@ def save_count_pca(features: np.ndarray, counts: np.ndarray, title: str, plots_d
         File stem; files are ``pca2d_bolls_<stem>.png`` and ``pca3d_bolls_<stem>.html``.
     hover : list of str or None, default=None
         Hover text for the 3-D plot.
+    value_range : tuple of float or None, default=None
+        Limits of the colour scale; ``None`` uses the range of ``counts``.
 
     Returns
     -------
     tuple of pathlib.Path
         The 2-D and 3-D files.
     """
-    return (save_pca_2d_values(features, counts, title, Path(plots_dir) / f"pca2d_bolls_{stem}.png"),
-            save_pca_3d_values(features, counts, title, Path(plots_dir) / f"pca3d_bolls_{stem}.html", hover=hover))
+    return (save_pca_2d_values(features, counts, title, Path(plots_dir) / f"pca2d_bolls_{stem}.png",
+                               value_range=value_range),
+            save_pca_3d_values(features, counts, title, Path(plots_dir) / f"pca3d_bolls_{stem}.html", hover=hover,
+                               value_range=value_range))
+
+
+MIN_PCA_SAMPLES = 4  # a 3-D PCA needs more than three points
+
+
+def save_condition_pca(features: np.ndarray, names: Sequence[str], counts: np.ndarray, conditions: np.ndarray,
+                       cfg: ProbeEvalConfig, variant: str, plots_dir: Path, hover: Sequence[str]) -> None:
+    """Write separate PCA plots for every dataset (e.g. foliated and defoliated).
+
+    The PCA is fitted on the images of one dataset only, so its components
+    describe the variation inside that dataset instead of the difference
+    between datasets, which dominates a pooled PCA. Class colours and the
+    boll-count colour scale are the same for every dataset.
+
+    Parameters
+    ----------
+    features : numpy.ndarray
+        Test embeddings ``(N, D)`` of all datasets.
+    names : sequence of str
+        Plot-status class per row.
+    counts : numpy.ndarray
+        Boll count per row (``NaN`` = unknown).
+    conditions : numpy.ndarray
+        Dataset (condition) name per row.
+    cfg : ProbeEvalConfig
+        Probe configuration (class names).
+    variant : str
+        Backbone variant.
+    plots_dir : pathlib.Path
+        Destination folder; files are ``pca2d_<variant>_<condition>.png``,
+        ``pca2d_bolls_<variant>_<condition>.png`` and the 3-D HTML versions.
+    hover : sequence of str
+        Hover text per row for the 3-D plots.
+    """
+    names, hover = np.asarray(names), np.asarray(hover)
+    known = counts[np.isfinite(counts)]
+    value_range = (float(known.min()), float(known.max())) if known.size else None
+    for condition in dict.fromkeys(conditions):
+        mask = conditions == condition
+        if mask.sum() < MIN_PCA_SAMPLES:
+            print(f"[{variant}] {condition}: only {int(mask.sum())} test images, PCA skipped.")
+            continue
+        title = f"{display_variant_name(variant)}\n{condition} dataset: GAP features (test, n={int(mask.sum())})"
+        for save, stem, suffix in ((save_pca_2d, "pca2d", "png"), (save_pca_3d, "pca3d", "html")):
+            save(features[mask], names[mask], title, plots_dir / f"{stem}_{variant}_{condition}.{suffix}",
+                 legend_title="plot status", label_order=cfg.class_names)
+        if np.isfinite(counts[mask]).any():
+            save_count_pca(features[mask], counts[mask], f"{title} by boll count", plots_dir,
+                           f"{variant}_{condition}", list(hover[mask]), value_range)
+
+
+def probe_condition_plots(cfg: ProbeEvalConfig) -> Dict[str, List[Path]]:
+    """Result and PCA figures of :func:`run_probe_evaluation`, grouped by dataset.
+
+    Parameters
+    ----------
+    cfg : ProbeEvalConfig
+        Probe configuration already evaluated.
+
+    Returns
+    -------
+    dict of str to list of pathlib.Path
+        For each dataset (e.g. ``"foliated"``, ``"defoliated"``) its existing
+        PNG files: metric bars, then per variant the confusion matrix, the PCA
+        by plot status and the PCA by boll count. Empty with a single dataset.
+    """
+    conditions = [source.condition for source in cfg.sources]
+    if len(conditions) < 2:
+        return {}
+    plots_dir = cfg.output_dir / "plots"
+    figures = {}
+    for condition in conditions:
+        names = [f"probe_metrics_{condition}.png"]
+        for stem in ("confusion", "pca2d", "pca2d_bolls"):
+            names += [f"{stem}_{variant}_{condition}.png" for variant in cfg.variants]
+        figures[condition] = [plots_dir / name for name in names if (plots_dir / name).exists()]
+    return figures
 
 
 def run_detection_pca(cfg: DetectionEvalConfig, split: Optional[str] = None,
@@ -396,7 +478,10 @@ def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
     Returns
     -------
     pandas.DataFrame
-        One row per variant with accuracy and macro F1.
+        One row per variant with accuracy and macro F1. With several datasets
+        one probe is trained on the pooled data; scores, confusion matrices
+        and PCA plots are written for each dataset as well as for the pool
+        (see :func:`probe_condition_plots`).
     """
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
     device = select_device(cfg.device)
@@ -425,12 +510,12 @@ def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
                 print(f"[{variant}] {condition}: accuracy {part['accuracy']:.4f}, macro F1 {part['macro_f1']:.4f} "
                       f"({int(mask.sum())} test images)")
                 save_confusion_matrix(part["confusion"], cfg.class_names,
-                                      f"{display_name} ({condition}): confusion matrix",
+                                      f"{display_name}\n{condition} dataset: confusion matrix",
                                       plots_dir / f"confusion_{variant}_{condition}.png")
         rows.append(row)
 
         histories[variant].to_csv(cfg.output_dir / f"probe_history_{variant}.csv", index=False)
-        save_confusion_matrix(summary["confusion"], cfg.class_names, f"{display_name}: confusion matrix",
+        save_confusion_matrix(summary["confusion"], cfg.class_names, f"{display_name}\nconfusion matrix",
                               plots_dir / f"confusion_{variant}.png")
         features, feature_labels = extract_embeddings(probe, test_loader)
         names = [cfg.class_names[i] for i in feature_labels]
@@ -439,6 +524,7 @@ def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
         save_pca_3d(features, names, f"{display_name}: GAP features (test)", plots_dir / f"pca3d_{variant}.html",
                     legend_title="plot status")
         if len(condition_names) > 1:
+            save_condition_pca(features, names, counts, conditions, cfg, variant, plots_dir, hover)
             save_pca_2d(features, conditions, f"{display_name}: GAP features by condition (test)",
                         plots_dir / f"pca2d_condition_{variant}.png", legend_title="condition")
             save_pca_3d(features, conditions, f"{display_name}: GAP features by condition (test)",
@@ -452,6 +538,12 @@ def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
     save_probe_loss_curves(histories, plots_dir / "probe_loss_curves.png")
     save_metric_bars(summary_frame, PROBE_METRICS, "Plot-status linear probe: LeJEPA vs COCO",
                      plots_dir / "probe_metrics.png")
+    if len(condition_names) > 1:
+        for condition in condition_names:
+            columns = {f"{metric}_{condition}": metric for metric in PROBE_METRICS}
+            save_metric_bars(summary_frame[["variant", *columns]].rename(columns=columns), PROBE_METRICS,
+                             f"Plot-status linear probe on the {condition} dataset: LeJEPA vs COCO",
+                             plots_dir / f"probe_metrics_{condition}.png")
     return summary_frame
 
 

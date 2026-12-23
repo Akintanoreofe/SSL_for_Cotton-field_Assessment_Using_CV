@@ -17,18 +17,20 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 import optuna
 import pandas as pd
+from ultralytics import YOLO
 
 from .core_evaluation import (
     DetectionEvalConfig,
     coco_state_dict,
     detection_init_weights,
     display_variant_name,
+    ensure_detection_split,
     finetune_detector,
     prepare_detection_split,
     ultralytics_device,
@@ -278,8 +280,6 @@ def benchmark_val_pass(weights: Path, data_yaml: Path, cfg: DetectionEvalConfig,
     ``baseline`` (conf=0.001, stock NMS limits) can take over an hour on MPS, hence opt-in.
     Also compares NMS on MPS vs one CPU transfer per batch. Speeds are Ultralytics per-image ms.
     """
-    from ultralytics import YOLO
-
     max_det = tuning_max_det(cfg)
     runs = [("tuned conf=%.2f, NMS on device" % TUNING_VAL_CONF, TUNING_VAL_CONF, True, False),
             ("tuned conf=%.2f, NMS on CPU" % TUNING_VAL_CONF, TUNING_VAL_CONF, True, True)]
@@ -361,79 +361,218 @@ def best_params(cfg: DetectionEvalConfig, tcfg: TuningConfig,
     return load_study(cfg, "lejepa_init", tcfg).best_params
 
 
+def final_run_name(arm: str, seed: int) -> str:
+    """Folder name of a final run inside ``cfg.runs_dir``."""
+    return f"final_{arm}_seed{seed}"
+
+
+def final_run_names(tcfg: TuningConfig) -> Dict[str, Tuple[str, int]]:
+    """Every final run needed for the comparison: run name to ``(arm, seed)``."""
+    return {final_run_name(arm, seed): (arm, seed) for arm in TUNING_ARMS for seed in tcfg.seeds}
+
+
+def check_saved_detector(weights: Path, cfg: DetectionEvalConfig) -> Tuple[bool, str]:
+    """Check that a ``.pt`` file is a detector fine-tuned for the classes of ``cfg``.
+
+    Parameters
+    ----------
+    weights : pathlib.Path
+        Ultralytics checkpoint.
+    cfg : DetectionEvalConfig
+        Detection configuration (classes and image size).
+
+    Returns
+    -------
+    finished : bool
+        ``False`` when the checkpoint comes from a training run that was interrupted.
+    description : str
+        Training epochs and image size, for logging.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the file does not exist.
+    ValueError
+        If it is not a detector trained on these classes, e.g. the stock COCO
+        ``yolov8n.pt`` or an exported initialisation with a random head.
+    """
+    weights = Path(weights)
+    if not weights.is_file():
+        raise FileNotFoundError(f"File not found: {weights}")
+    try:
+        model = YOLO(str(weights))
+        classes, checkpoint = model.names, model.ckpt or {}
+    except Exception as error:
+        raise ValueError(f"{weights} is not a readable YOLO detector ({error}).") from error
+    if len(classes) != len(cfg.class_names):
+        raise ValueError(f"{weights} predicts {len(classes)} classes, expected {len(cfg.class_names)} "
+                         f"{cfg.class_names}. Give the detector fine-tuned on cotton bolls (best.pt), "
+                         "not the initial weights.")
+    if checkpoint.get("epoch") is None:
+        raise ValueError(f"{weights} holds initial weights that were never fine-tuned.")
+    train_args = checkpoint.get("train_args") or {}
+    size = train_args.get("imgsz")
+    if size is not None and size != cfg.image_size:
+        print(f"WARNING: {weights} was trained at image size {size} but is evaluated at {cfg.image_size}.")
+    # Ultralytics sets epoch to -1 when training ends; interrupted runs keep the epoch number.
+    finished = int(checkpoint["epoch"]) == -1
+    return finished, f"{train_args.get('epochs', '?')} epochs, image size {size or '?'}"
+
+
+def find_saved_detectors(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConfig()) -> Dict[str, Path]:
+    """Find the fine-tuned detectors that are already saved in ``cfg.runs_dir``.
+
+    For each final run the folder ``final_<arm>_seed<k>`` is checked first and
+    then, for the first seed, the run of :func:`lejepa_cotton.pipeline.run_detection_evaluation`
+    named after the variant (``lejepa``, ``coco_backbone``). Nothing is trained
+    or deleted, and unfinished runs are reported but not used.
+
+    Parameters
+    ----------
+    cfg : DetectionEvalConfig
+        Detection configuration.
+    tcfg : TuningConfig
+        Supplies the final-training seeds.
+
+    Returns
+    -------
+    dict of str to pathlib.Path
+        Final run name to ``best.pt``; missing runs are left out.
+    """
+    found: Dict[str, Path] = {}
+    for name, (arm, seed) in final_run_names(tcfg).items():
+        folders = [name] + ([TUNING_ARMS[arm]] if seed == tcfg.seeds[0] else [])
+        for folder in folders:
+            weights = cfg.runs_dir / folder / "weights" / "best.pt"
+            if not weights.is_file():
+                continue
+            try:
+                finished, description = check_saved_detector(weights, cfg)
+            except ValueError as error:
+                print(f"[{name}] ignored: {error}")
+                continue
+            if not finished:
+                print(f"[{name}] ignored: training of {weights} was interrupted.")
+                continue
+            print(f"[{name}] found saved model {weights} ({description})")
+            found[name] = weights
+            break
+    return found
+
+
+def warn_if_not_comparable(cfg: DetectionEvalConfig, weights: Dict[str, Path]) -> None:
+    """Warn when saved detectors were not all produced by :func:`retrain_best` in this output folder."""
+    other = {name: path for name, path in weights.items()
+             if Path(path).resolve() != (cfg.runs_dir / name / "weights" / "best.pt").resolve()}
+    if other:
+        print("WARNING: these models do not come from the final-training step: "
+              + ", ".join(f"{name} = {path}" for name, path in other.items())
+              + ".\n  Check that they were trained on the training images of this split (otherwise the evaluation "
+                "scores are inflated) and with the same settings as the model they are compared with.")
+
+
+def score_detector(weights: Path, data_yaml: Path, cfg: DetectionEvalConfig, arm: str, seed: int,
+                   device: str) -> List[dict]:
+    """Score one detector on the evaluation split and, as a diagnostic, on the training split."""
+    name = final_run_name(arm, seed)
+    # conf=0.001 floods NMS; without the patched time limit Ultralytics silently drops detections.
+    with tuning_nms(TUNING_MAX_NMS, TUNING_NMS_MAX_TIME_IMG, TUNING_NMS_ON_CPU) as timeouts:
+        rows = [{"arm": arm, "seed": seed, "split": label,
+                 **validate_detector(weights, data_yaml, cfg, name, device, split=split,
+                                     conf=FINAL_EVAL_CONF, max_det=tuning_max_det(cfg)),
+                 "weights": str(weights)}
+                for label, split in (("eval", evaluation_split(cfg)), ("train", "train"))]
+    if timeouts.count:
+        print(f"WARNING: {name} had {timeouts.count} NMS timeout(s) during final scoring.")
+    return rows
+
+
 def retrain_best(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConfig(),
                  studies: Optional[Dict[str, optuna.Study]] = None,
-                 reuse_existing: bool = False) -> pd.DataFrame:
-    """Train both arms for ``final_epochs`` with the best LeJEPA hyper-parameters.
+                 reuse_existing: bool = False,
+                 weights: Optional[Dict[str, Path]] = None) -> pd.DataFrame:
+    """Score both arms, training only the ones without a saved detector.
 
-    With ``reuse_existing=True`` an arm/seed whose run finished with the same epoch count
-    (``best.pt`` and its score cache exist) is not retrained; its stored scores are reused.
-    The default retrains everything.
+    Saved detectors are evaluated as they are: they are never retrained or
+    deleted. An arm without one is trained for ``final_epochs`` with the best
+    LeJEPA hyper-parameters; the LeJEPA-init and COCO-init backbones use the
+    identical pipeline and parameters. Each model is scored on the evaluation
+    split (the test split when ``cfg.test_ratio > 0``, else validation), the
+    primary benchmark, and on the training split as a diagnostic.
 
-    The LeJEPA-init and COCO-init backbones use the identical pipeline and
-    parameters. Each model is scored on the evaluation split (the test split
-    when ``cfg.test_ratio > 0``, else validation), the primary benchmark, and
-    on the training split as a diagnostic.
+    Parameters
+    ----------
+    cfg : DetectionEvalConfig
+        Detection configuration.
+    tcfg : TuningConfig
+        Final-training epochs and seeds.
+    studies : dict or None, default=None
+        Output of :func:`run_tuning`; only needed for arms that are trained.
+    reuse_existing : bool, default=False
+        Look for saved detectors with :func:`find_saved_detectors`. With
+        ``False`` and no ``weights``, both arms are retrained.
+    weights : dict of str to pathlib.Path or None, default=None
+        Saved detectors to evaluate (run name to ``.pt``), as returned by
+        :func:`lejepa_cotton.prompts.prompt_saved_detectors`. Takes precedence
+        over ``reuse_existing``; runs left out are trained.
 
     Returns
     -------
     pandas.DataFrame
         One row per arm, seed and split (``"eval"`` or ``"train"``) with
-        precision, recall, F1, mAP50, mAP50-95 and mAP75; also saved to
-        ``<output_dir>/optuna/final_runs.csv`` and ``final_summary.csv``
-        (evaluation split, mean ± std per arm). Finished runs are reused.
+        precision, recall, F1, mAP50, mAP50-95, mAP75 and the ``weights`` file
+        that was scored; also saved to ``<output_dir>/optuna/final_runs.csv``
+        and ``final_summary.csv`` (evaluation split, mean ± std per arm).
     """
+    if weights is None:
+        weights = find_saved_detectors(cfg, tcfg) if reuse_existing else {}
+    runs_needed = final_run_names(tcfg)
+    unknown = set(weights) - set(runs_needed)
+    if unknown:
+        raise ValueError(f"Unknown run names {sorted(unknown)}; expected {list(runs_needed)}.")
+    for path in weights.values():
+        check_saved_detector(path, cfg)
+    warn_if_not_comparable(cfg, weights)
     device = ultralytics_device(select_device(cfg.device))
-    data_yaml = cfg.split_dir / "dataset.yaml"
-    if not data_yaml.exists():
-        raise FileNotFoundError(f"{data_yaml} not found; run run_tuning first.")
-    coco_state = coco_state_dict(cfg.weights)
     folder = cfg.output_dir / "optuna"
     folder.mkdir(parents=True, exist_ok=True)
-    params = best_params(cfg, tcfg, studies)
+    data_yaml = ensure_detection_split(cfg)
     arm_epochs = {"lejepa_init": tcfg.lejepa_final_epochs or tcfg.final_epochs, "coco_init": tcfg.final_epochs}
-    print(f"Final training (epochs {arm_epochs}) of both arms with: {params}")
-    eval_split = evaluation_split(cfg)
-    max_det = tuning_max_det(cfg)
+    to_train = [name for name in runs_needed if name not in weights]
+    if to_train:
+        coco_state = coco_state_dict(cfg.weights)
+        params = best_params(cfg, tcfg, studies)
+        print(f"Final training of {to_train} (epochs {arm_epochs}) with: {params}")
     rows = []
-    for arm in TUNING_ARMS:
+    for name, (arm, seed) in runs_needed.items():
+        if name in weights:
+            best = Path(weights[name])
+            print(f"[{name}] evaluating saved model {best} (no training)", flush=True)
+            rows.extend(score_detector(best, data_yaml, cfg, arm, seed, device))
+            continue
+        run_cfg = apply_params(cfg, params, arm_epochs[arm], seed)
         init = _init_weights(cfg, arm)
-        for seed in tcfg.seeds:
-            run_cfg = apply_params(cfg, params, arm_epochs[arm], seed)
-            name = f"final_{arm}_seed{seed}"
-            cache = folder / f"final_{arm}_ep{arm_epochs[arm]}_seed{seed}.json"
-            if reuse_existing and cache.exists() and (cfg.runs_dir / name / "weights" / "best.pt").exists():
-                print(f"[{name}] reusing finished run and scores ({cache.name})", flush=True)
-                rows.extend(json.loads(cache.read_text()))
-                continue
-            # Otherwise fine-tune from the pretrained initialisation: stored runs and score caches are discarded.
-            shutil.rmtree(cfg.runs_dir / name, ignore_errors=True)
-            for stale in folder.glob(f"final_{arm}_ep*_seed{seed}.json"):
-                stale.unlink()
-            train_cfg = replace(run_cfg, val_conf=TUNING_VAL_CONF, workers=final_workers(run_cfg),
-                                train_overrides={**run_cfg.train_overrides, "max_det": max_det,
-                                                 "cache": "ram"})
-            print(f"[{name}] training {arm_epochs[arm]} epochs from {init}", flush=True)
-            with tuning_nms(TUNING_MAX_NMS, TUNING_NMS_MAX_TIME_IMG, TUNING_NMS_ON_CPU) as timeouts:
-                run_dir, _ = finetune_detector(init, data_yaml, train_cfg, name, device, coco_state,
-                                               TUNING_ARMS[arm])
-            if timeouts.count:
-                print(f"WARNING: {name} had {timeouts.count} NMS timeout(s) during training validation.")
-            best = run_dir / "weights" / "best.pt"
-            # conf=0.001 floods NMS; without the patched time limit Ultralytics silently drops detections.
-            with tuning_nms(TUNING_MAX_NMS, TUNING_NMS_MAX_TIME_IMG, TUNING_NMS_ON_CPU) as timeouts:
-                arm_rows = [{"arm": arm, "seed": seed, "split": label,
-                             **validate_detector(best, data_yaml, run_cfg, name, device, split=split,
-                                                 conf=FINAL_EVAL_CONF, max_det=max_det)}
-                            for label, split in (("eval", eval_split), ("train", "train"))]
-            if timeouts.count:
-                print(f"WARNING: {name} had {timeouts.count} NMS timeout(s) during final scoring.")
-            cache.write_text(json.dumps(arm_rows))
-            rows.extend(arm_rows)
+        shutil.rmtree(cfg.runs_dir / name, ignore_errors=True)
+        train_cfg = replace(run_cfg, val_conf=TUNING_VAL_CONF, workers=final_workers(run_cfg),
+                            train_overrides={**run_cfg.train_overrides, "max_det": tuning_max_det(cfg),
+                                             "cache": "ram"})
+        print(f"[{name}] training {arm_epochs[arm]} epochs from {init}", flush=True)
+        with tuning_nms(TUNING_MAX_NMS, TUNING_NMS_MAX_TIME_IMG, TUNING_NMS_ON_CPU) as timeouts:
+            run_dir, _ = finetune_detector(init, data_yaml, train_cfg, name, device, coco_state,
+                                           TUNING_ARMS[arm])
+        if timeouts.count:
+            print(f"WARNING: {name} had {timeouts.count} NMS timeout(s) during training validation.")
+        rows.extend(score_detector(run_dir / "weights" / "best.pt", data_yaml, run_cfg, arm, seed, device))
     runs = pd.DataFrame(rows)
     runs.to_csv(folder / "final_runs.csv", index=False)
     summary_table(runs[runs["split"] == "eval"]).to_csv(folder / "final_summary.csv")
     return runs
+
+
+def scored_weights(runs: pd.DataFrame) -> Dict[str, Path]:
+    """Run name to the detector file scored by :func:`retrain_best`."""
+    unique = runs.drop_duplicates(["arm", "seed"])
+    return {final_run_name(row.arm, row.seed): Path(row.weights) for row in unique.itertuples()}
 
 
 def summary_table(runs: pd.DataFrame) -> pd.DataFrame:
