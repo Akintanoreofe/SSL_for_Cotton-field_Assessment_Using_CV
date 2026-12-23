@@ -3,6 +3,8 @@
 The plot-status probe pools two datasets: foliated plots and defoliated plots.
 :func:`prompt_classification_datasets` asks for each folder (and optionally its
 annotation file), checks it, and returns specs for ``ProbeEvalConfig(datasets=...)``.
+:func:`prompt_saved_detectors` finds the fine-tuned YOLO detectors that are
+already saved and asks for the ones it cannot find.
 """
 
 from __future__ import annotations
@@ -10,8 +12,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Union
 
-from .core_evaluation import ProbeDatasetSpec, find_annotation_file
+from .core_evaluation import DetectionEvalConfig, ProbeDatasetSpec, find_annotation_file
 from .core_pretraining import list_images
+from .tuning import TUNING_ARMS, TuningConfig, check_saved_detector, final_run_names, find_saved_detectors
 
 PathLike = Union[str, Path]
 DEFAULT_CONDITIONS = ("foliated", "defoliated")
@@ -133,3 +136,83 @@ def prompt_classification_datasets(
         print(f"  {condition}: {image_dir} (annotations: {annotation_path.name})")
         specs.append(ProbeDatasetSpec(condition, image_dir, annotation_path))
     return specs
+
+
+ARM_LABELS = {"lejepa_init": "LeJEPA", "coco_init": "COCO-backbone"}
+
+
+def prompt_saved_detectors(
+    cfg: DetectionEvalConfig,
+    tcfg: TuningConfig = TuningConfig(),
+    defaults: Optional[Dict[str, Optional[PathLike]]] = None,
+    input_fn: Callable[[str], str] = input,
+    max_attempts: int = 5,
+) -> Dict[str, Path]:
+    """Find the saved fine-tuned YOLO detectors, asking for any that is missing.
+
+    Order per model: the path given in ``defaults``, then the runs saved in
+    ``cfg.runs_dir`` (:func:`lejepa_cotton.tuning.find_saved_detectors`), then
+    a prompt. A model is only left for training when the user types ``train``.
+
+    Parameters
+    ----------
+    cfg : DetectionEvalConfig
+        Detection configuration.
+    tcfg : TuningConfig
+        Supplies the final-training seeds.
+    defaults : dict of str to path or None, default=None
+        Known detector per arm for the first seed, e.g.
+        ``{"lejepa_init": "best.pt", "coco_init": None}``.
+    input_fn : callable, default=input
+        Prompt function (replaceable for tests).
+    max_attempts : int, default=5
+        Invalid answers allowed per model before giving up.
+
+    Returns
+    -------
+    dict of str to pathlib.Path
+        Run name to detector file, ready for ``retrain_best(weights=...)``.
+        Runs the user chose to train are left out.
+
+    Raises
+    ------
+    ValueError
+        If ``defaults`` names an unknown arm.
+    RuntimeError
+        If a model is still missing after ``max_attempts``.
+    """
+    defaults = defaults or {}
+    if set(defaults) - set(TUNING_ARMS):
+        raise ValueError(f"Unknown arms {sorted(set(defaults) - set(TUNING_ARMS))}; expected {list(TUNING_ARMS)}.")
+    saved = find_saved_detectors(cfg, tcfg)
+    chosen: Dict[str, Path] = {}
+    for name, (arm, seed) in final_run_names(tcfg).items():
+        default = defaults.get(arm) if seed == tcfg.seeds[0] else None
+        if default is None and name in saved:
+            chosen[name] = saved[name]
+            continue
+        path = clean_path(default) if default is not None else None
+        for attempt in range(max_attempts + 1):
+            if path is None:
+                if attempt == max_attempts:
+                    raise RuntimeError(f"No saved model for {name} after {max_attempts} attempts.")
+                answer = input_fn(f"No saved {ARM_LABELS[arm]} detector for {name}. "
+                                  "Path to its best.pt, or type 'train' to train it: ")
+                if str(answer).strip().lower() == "train":
+                    print(f"[{name}] will be trained.")
+                    break
+                path = clean_path(answer)
+                if path is None:
+                    continue
+            try:
+                finished, description = check_saved_detector(path, cfg)
+            except (FileNotFoundError, ValueError) as error:
+                print(f"  {error}")
+                path = None
+                continue
+            if not finished:
+                print(f"WARNING: training of {path} was interrupted; its scores may be too low.")
+            print(f"[{name}] using {path} ({description})")
+            chosen[name] = path
+            break
+    return chosen

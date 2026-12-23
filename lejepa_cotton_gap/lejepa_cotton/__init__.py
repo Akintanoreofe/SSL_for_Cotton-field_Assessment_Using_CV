@@ -15,7 +15,8 @@ visualization
 pipeline
     Runners that combine the three modules end to end.
 prompts
-    Interactive prompts for the foliated and defoliated plot-status datasets.
+    Interactive prompts for the foliated and defoliated plot-status datasets
+    and for saved YOLO detectors.
 """
 
 from .core_evaluation import (
@@ -65,16 +66,21 @@ from .pipeline import (
     run_pretraining,
     run_probe_evaluation,
     run_probe_roc,
+    probe_condition_plots,
 )
 from .predict_video import predict_video
-from .prompts import prompt_classification_datasets
+from .prompts import prompt_classification_datasets, prompt_saved_detectors
 from .tuning import (
     RECOMMENDED_PARAMS,
     TuningConfig,
+    best_params_path,
+    final_run_names,
+    find_saved_detectors,
     plot_optimization_history,
     print_best_params,
     retrain_best,
     run_tuning,
+    scored_weights,
     summary_table,
 )
 
@@ -95,6 +101,12 @@ __all__ = [
     "ProbeDatasetSpec",
     "ProbeEvalConfig",
     "prompt_classification_datasets",
+    "prompt_saved_detectors",
+    "probe_condition_plots",
+    "best_params_path",
+    "final_run_names",
+    "find_saved_detectors",
+    "scored_weights",
     "run_detection_pca",
     "RandomRotationReflect",
     "RotationConfig",

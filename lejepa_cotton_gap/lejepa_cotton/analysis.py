@@ -39,6 +39,8 @@ from .tuning import (
     TUNING_NMS_ON_CPU,
     TuningConfig,
     evaluation_split,
+    final_run_name,
+    scored_weights,
     tuning_max_det,
 )
 
@@ -200,8 +202,12 @@ def save_overlap_examples(predictions: Dict[str, Dict[str, dict]], image_dir: Pa
     return out_path
 
 
-def _final_weights(cfg: DetectionEvalConfig, arm: str, seed: int) -> Path:
-    return cfg.runs_dir / f"final_{arm}_seed{seed}" / "weights" / "best.pt"
+def _final_weights(cfg: DetectionEvalConfig, arm: str, seed: int, runs: Optional[pd.DataFrame] = None) -> Path:
+    """Detector scored for an arm: the file recorded in ``runs``, else the default final-run path."""
+    name = final_run_name(arm, seed)
+    if runs is not None and "weights" in runs:
+        return scored_weights(runs)[name]
+    return cfg.runs_dir / name / "weights" / "best.pt"
 
 
 def _markdown(table: pd.DataFrame) -> str:
@@ -212,8 +218,13 @@ def _markdown(table: pd.DataFrame) -> str:
 
 
 def overlap_comparison(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConfig(),
-                       ocfg: OverlapConfig = OverlapConfig()) -> Dict[str, object]:
+                       ocfg: OverlapConfig = OverlapConfig(),
+                       runs: Optional[pd.DataFrame] = None) -> Dict[str, object]:
     """Compare LeJEPA and COCO backbones on overlapping/occluded evaluation images.
+
+    ``runs`` (output of :func:`lejepa_cotton.tuning.retrain_best`) tells which
+    detector file was evaluated per arm; without it the final runs in
+    ``cfg.runs_dir`` are used.
 
     Returns
     -------
@@ -239,7 +250,7 @@ def overlap_comparison(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConf
     max_det = tuning_max_det(cfg)
     rows, predictions, occlusion = [], {}, []
     for arm in TUNING_ARMS:
-        weights = _final_weights(cfg, arm, seed)
+        weights = _final_weights(cfg, arm, seed, runs)
         # Same scoped NMS patch as final scoring: no time limit (it silently drops detections) and CPU NMS on MPS.
         with tuning_nms(TUNING_MAX_NMS, TUNING_NMS_MAX_TIME_IMG, TUNING_NMS_ON_CPU) as timeouts:
             scores = validate_detector(weights, data_yaml, cfg, f"overlap_{arm}", device, split="val",
@@ -375,9 +386,12 @@ def curve_summary(run_dir: Path) -> Dict[str, float]:
             "best_val_map": float(log[map_col].max())}
 
 
-def diagnose(row_train: pd.Series, row_eval: pd.Series, curves: Dict[str, float], quality: Dict[str, float],
+def diagnose(row_train: pd.Series, row_eval: pd.Series, curves: Optional[Dict[str, float]], quality: Dict[str, float],
              confident_fp: float) -> List[str]:
-    """Rule-based reading of the train-vs-eval metrics; thresholds are heuristics."""
+    """Rule-based reading of the train-vs-eval metrics; thresholds are heuristics.
+
+    ``curves`` is ``None`` when no training log is available; loss-curve rules are then skipped.
+    """
     findings = []
     train_map, eval_map = float(row_train["mAP50-95"]), float(row_eval["mAP50-95"])
     gap = train_map - eval_map
@@ -387,13 +401,13 @@ def diagnose(row_train: pd.Series, row_eval: pd.Series, curves: Dict[str, float]
     if gap > 0.15 and train_map >= 0.3:
         findings.append(f"OVERFITTING: training mAP50-95 {train_map:.3f} exceeds evaluation {eval_map:.3f} by "
                         f"{gap:.3f}. Use more data/augmentation or stronger regularisation.")
-    if curves["val_loss_last"] > 1.15 * curves["val_loss_min"] and curves["val_loss_min_epoch"] < curves["epochs"] - 3:
+    if curves and curves["val_loss_last"] > 1.15 * curves["val_loss_min"] and curves["val_loss_min_epoch"] < curves["epochs"] - 3:
         findings.append(f"Validation loss bottomed at epoch {curves['val_loss_min_epoch']} then rose "
                         f"({curves['val_loss_min']:.3f} -> {curves['val_loss_last']:.3f}): overfitting signal.")
-    if curves["last_epoch_train_drop"] > 0.05 * max(curves["train_loss_last"], 1e-9):
+    if curves and curves["last_epoch_train_drop"] > 0.05 * max(curves["train_loss_last"], 1e-9):
         findings.append("OPTIMIZATION: training loss is still falling at the end of training, so the run is "
                         "under-trained (30 epochs may be too few) or the schedule ends too early.")
-    if train_map < 0.3 and curves["train_loss_last"] > 0.8 * curves["train_loss_first"]:
+    if curves and train_map < 0.3 and curves["train_loss_last"] > 0.8 * curves["train_loss_first"]:
         findings.append("OPTIMIZATION: training loss barely decreased; check learning rate, optimizer and "
                         "backbone freezing.")
     if confident_fp > 0.3:
@@ -433,15 +447,18 @@ def training_diagnostics(cfg: DetectionEvalConfig, runs: pd.DataFrame,
     quality_table.to_csv(folder / "label_quality.csv")
     lines += ["Annotation statistics:", "", _markdown(quality_table.round(4)), ""]
     for arm, variant in TUNING_ARMS.items():
-        weights = _final_weights(cfg, arm, seed)
-        curves = curve_summary(weights.parents[1])
+        weights = _final_weights(cfg, arm, seed, runs)
+        has_log = (weights.parents[1] / "results.csv").exists()
+        curves = curve_summary(weights.parents[1]) if has_log else None
         confident = confident_false_positive_rate(weights, cfg.split_dir, "train", cfg.image_size, device)
         findings = diagnose(metrics.loc[(arm, "train")], metrics.loc[(arm, "eval")], curves,
                             quality["train"], confident)
+        log_text = (f"epochs {curves['epochs']}, best val mAP50-95 {curves['best_val_map']:.3f} at epoch "
+                    f"{curves['best_map_epoch']}; train loss {curves['train_loss_first']:.3f} -> "
+                    f"{curves['train_loss_last']:.3f}" if curves else
+                    "no training log (results.csv) next to this model, loss-curve checks skipped")
         lines += [f"### {display_variant_name(variant)}",
-                  f"- epochs {curves['epochs']}, best val mAP50-95 {curves['best_val_map']:.3f} at epoch "
-                  f"{curves['best_map_epoch']}; train loss {curves['train_loss_first']:.3f} -> "
-                  f"{curves['train_loss_last']:.3f}; confident-FP rate on train {confident:.2f}"]
+                  f"- {log_text}; confident-FP rate on train {confident:.2f}"]
         lines += [f"- {f}" for f in findings]
         lines.append("")
     text = "\n".join(lines)
@@ -465,7 +482,7 @@ def run_final_report(cfg: DetectionEvalConfig, runs: pd.DataFrame, tcfg: TuningC
     sections = [f"## Primary benchmark: {split} split", "",
                 _markdown(primary.round(4)), ""]
     print("\n".join(sections))
-    overlap = overlap_comparison(cfg, tcfg, ocfg)
+    overlap = overlap_comparison(cfg, tcfg, ocfg, runs)
     diagnostics = training_diagnostics(cfg, runs, tcfg)
     report = "\n".join(sections + [overlap["text"], "", diagnostics])
     path = folder / "final_report.md"

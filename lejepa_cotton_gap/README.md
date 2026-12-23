@@ -19,7 +19,7 @@ lejepa_cotton_gap/
     ├── core_evaluation.py           # detection fine-tuning + linear probe
     ├── visualization.py             # every plot
     ├── pipeline.py                  # runners that wire the three modules together
-    └── prompts.py                   # asks for the foliated / defoliated plot-status folders
+    └── prompts.py                   # finds saved detectors, asks for missing paths
 ```
 
 Each module has one job, and shared helpers are defined once and imported. For example, `load_rgb`, `list_images` and `build_eval_transform` live in `core_pretraining`. `read_yolo_labels` and `extract_embeddings` live in `core_evaluation`. No core module contains a hard-coded directory: paths only enter through the config dataclasses, which are filled in by the notebook or `run_pipeline.py`.
@@ -82,7 +82,7 @@ The default comparison is `("lejepa", "coco")`. In detection, `coco` also brings
 1. **Detection fine-tuning** (`run_detection_evaluation`). The pipeline builds one reproducible train/val split, fine-tunes every variant with identical hyper-parameters, and reports precision, recall, AP50, AP50-95 and AP75. Validation uses Ultralytics' default low confidence threshold so that AP is computed over the whole precision–recall curve. The `conf` setting only affects the drawn overlays.
 2. **Linear probe** (`run_probe_evaluation`). The backbone is frozen, and its BatchNorm layers are kept in eval mode. A linear layer is trained on the concatenated P3/P4/P5 GAP vectors using a stratified split, and the pipeline reports accuracy, macro-F1 and a confusion matrix. Model selection uses the lowest test loss, which mirrors the original protocol. Use a separate validation split if you need an unbiased estimate.
 
-   The probe takes two datasets, **foliated** and **defoliated** plots (`ProbeEvalConfig(datasets=...)`). They are pooled, split with stratification by class and condition, and scored overall and per condition (`accuracy_<condition>`, `macro_f1_<condition>` in `probe_summary.csv`, plus `confusion_<variant>_<condition>.png`). `prompt_classification_datasets()` asks for both folders when the notebook or `run_pipeline.py` starts; set `FOLIATED_DIR` / `DEFOLIATED_DIR` to skip the prompt. A single `image_dir` still works.
+   The probe takes two datasets, **foliated** and **defoliated** plots (`ProbeEvalConfig(datasets=...)`). They are pooled, split with stratification by class and condition, and scored overall and per condition (`accuracy_<condition>`, `macro_f1_<condition>` in `probe_summary.csv`, plus `probe_metrics_<condition>.png` and `confusion_<variant>_<condition>.png`). Each dataset also gets its own PCA, fitted on that dataset only: `pca2d_<variant>_<condition>.png` (plot status) and `pca2d_bolls_<variant>_<condition>.png` (boll count), with 3-D HTML versions. `probe_condition_plots(cfg)` lists these figures per dataset. `prompt_classification_datasets()` asks for both folders when the notebook or `run_pipeline.py` starts; set `FOLIATED_DIR` / `DEFOLIATED_DIR` to skip the prompt. A single `image_dir` still works.
 3. **PCA coloured by boll count.** Both tasks write a 2-D PCA (`pca2d_bolls_*.png`) and an interactive 3-D PCA (`pca3d_bolls_*.html`) of the backbone GAP features, coloured by the number of bolls in each image (images without a count appear in grey).
    - *Detection* (`run_detection_pca`, also run at the end of `run_detection_evaluation`): uses the held-out test split (or validation), counts = labelled boxes. It plots each variant's backbone before fine-tuning and each fine-tuned detector in `runs/` after fine-tuning.
    - *Classification*: uses the probe test images. Counts come from a count field in the annotations (`boll_count`, `num_bolls`, `n_bolls`, `bolls` or `count`), else from a YOLO label `.txt` with the image's name, else from the fine-tuned detector given as `count_weights` (in `run_all` the fine-tuned LeJEPA detector is used by default). The counts used are saved in `probe_test_images.csv`. The probe also writes `pca*_condition_*` plots coloured by foliated/defoliated.
@@ -172,6 +172,14 @@ print(summary_table(runs[runs["split"] == "eval"]))   # evaluation (test) split 
 run_final_report(det, runs, tcfg)          # overlap/occlusion comparison + train-vs-eval diagnostics
 ```
 
+**Evaluating saved models without training.** `prompt_saved_detectors` looks for finished detectors in `detection/runs/` (`final_lejepa_init_seed0`, `final_coco_init_seed0`, then `lejepa`, `coco_backbone`) and asks for the path of any it cannot find; type `train` to train that one instead. `retrain_best(..., weights=saved)` scores the saved models as they are and never retrains or deletes them. An existing `split_dataset/` is kept so the test images stay the ones held out during training.
+
+```python
+from lejepa_cotton import prompt_saved_detectors
+saved = prompt_saved_detectors(det, tcfg)          # or pass {"lejepa_init": "path/best.pt", "coco_init": None}
+runs = retrain_best(det, tcfg, weights=saved)      # no tuning or training when both models are saved
+```
+
 Only the LeJEPA-init arm is tuned (search space: lr0, lrf, weight_decay, optimizer, warmup_epochs, backbone freeze epochs, backbone LR multiplier, mosaic, close_mosaic, mixup). Studies are stored in `detection/optuna/studies.db` and the best configuration in `detection/optuna/best_params_lejepa.json`; the test split is only read by `retrain_best`. The final 30-epoch training of both backbones uses that configuration, so the comparison differs only in the pretrained backbone. The evaluation (test) split is the primary benchmark; the training split is scored only for diagnostics (precision, recall, F1, mAP50, mAP50-95).
 
 `run_final_report` writes to `detection/analysis/`: `overlap_comparison.md` (metrics on evaluation images with overlapping or heavily occluded boxes, recall on occluded boxes, per-image wins, `overlap_examples.png` with predictions and per-image metrics, and a summary of where LeJEPA helps or not), `training_diagnostics.md` (train vs evaluation metrics, loss curves, annotation statistics and a rule-based underfitting/overfitting/data/annotation/optimisation reading) and the combined `final_report.md`. Overlap is defined by `OverlapConfig` (IoU >= 0.3 between boxes, or a box >= 50% covered). `run_detection_evaluation` still fine-tunes the variants with default settings and writes `eval/boxes_<variant>.csv`. The notebook `notebooks/run_gap_lejepa_pipeline.ipynb` runs this whole flow.
@@ -193,7 +201,8 @@ outputs/
 └── plot_status_probe/
     ├── probe_summary.csv, probe_history_<variant>.csv, probe_test_images.csv
     └── plots/{probe_metrics.png, probe_loss_curves.png, confusion_*.png, pca2d_*.png, pca3d_*.html,
-               pca2d_bolls_*.png, pca3d_bolls_*.html, pca2d_condition_*.png, pca3d_condition_*.html}
+               pca2d_bolls_*.png, pca3d_bolls_*.html, pca2d_condition_*.png, pca3d_condition_*.html,
+               *_<variant>_<condition>.{png,html}, probe_metrics_<condition>.png}   # one set per dataset
 ```
 
 ## Data expectations

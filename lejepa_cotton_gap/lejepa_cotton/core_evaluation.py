@@ -674,6 +674,31 @@ class DetectionEvalConfig:
         return self.output_dir / "eval"
 
 
+def ensure_detection_split(cfg: DetectionEvalConfig) -> Path:
+    """Return the ``dataset.yaml`` of the detection split, creating the split only if it is missing.
+
+    An existing split is kept because saved detectors were trained on its
+    training images; a different split could put those images in the test set.
+
+    Parameters
+    ----------
+    cfg : DetectionEvalConfig
+        Detection configuration.
+
+    Returns
+    -------
+    pathlib.Path
+        Path of ``dataset.yaml``.
+    """
+    data_yaml = cfg.split_dir / "dataset.yaml"
+    needed = ("train", "val", "test") if cfg.test_ratio > 0 else ("train", "val")
+    if data_yaml.exists() and all((cfg.split_dir / "images" / s).is_dir() for s in needed):
+        print(f"Using the existing detection split in {cfg.split_dir}")
+        return data_yaml
+    return prepare_detection_split(cfg.source_dir, cfg.split_dir, cfg.class_names, cfg.val_ratio,
+                                   cfg.max_train_images, cfg.seed, cfg.split_by, cfg.test_ratio)
+
+
 def detection_init_weights(variant: str, sources: WeightSources, export_dir: Path,
                            name: Optional[str] = None) -> str:
     """Return the weights ``YOLO(...)`` should start from for a variant.
