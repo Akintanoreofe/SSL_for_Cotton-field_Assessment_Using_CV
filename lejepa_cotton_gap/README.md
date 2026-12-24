@@ -173,12 +173,14 @@ print(summary_table(runs[runs["split"] == "eval"]))   # evaluation (test) split 
 run_final_report(det, runs, tcfg)          # overlap/occlusion comparison + train-vs-eval diagnostics
 ```
 
-**Evaluating saved models without training.** `prompt_saved_detectors` looks for finished detectors in `detection/runs/` (`final_lejepa_init_seed0`, `final_coco_init_seed0`, then `lejepa`, `coco_backbone`) and asks for the path of any it cannot find; type `train` to train that one instead. `retrain_best(..., weights=saved)` scores the saved models as they are and never retrains or deletes them. An existing `split_dataset/` is kept so the test images stay the ones held out during training.
+**Frozen and fine-tuned backbones.** Detection is reported for both states (`TuningConfig.backbones`). *Frozen* keeps the pretrained backbone, including its BatchNorm statistics, and trains only the neck and head (`final_<arm>_frozen_seed<k>`); *fine-tuned* trains everything (`final_<arm>_seed<k>`). Each detector's backbone is compared with the pretrained one before scoring, and a model labelled frozen whose backbone changed is rejected. `detection_table(runs, "frozen")` and `detection_table(runs, "fine-tuned")` give the results.
+
+**Evaluating saved models without training.** `prompt_saved_detectors` looks for finished detectors in `detection/runs/` (the names above; otherwise `lejepa` / `coco_backbone` for fine-tuned models, and any run with an unchanged backbone for frozen ones) and asks for the path of any it cannot find; type `train` to train that one instead. `retrain_best(..., weights=saved)` scores the saved models as they are and never retrains or deletes them. An existing `split_dataset/` is kept so the test images stay the ones held out during training.
 
 ```python
 from lejepa_cotton import prompt_saved_detectors
-saved = prompt_saved_detectors(det, tcfg)          # or pass {"lejepa_init": "path/best.pt", "coco_init": None}
-runs = retrain_best(det, tcfg, weights=saved)      # no tuning or training when both models are saved
+saved = prompt_saved_detectors(det, tcfg)          # or pass {"lejepa_init": "path/best.pt", "lejepa_init_frozen": None, ...}
+runs = retrain_best(det, tcfg, weights=saved)      # no tuning or training when all models are saved
 ```
 
 Only the LeJEPA-init arm is tuned (search space: lr0, lrf, weight_decay, optimizer, warmup_epochs, backbone freeze epochs, backbone LR multiplier, mosaic, close_mosaic, mixup). Studies are stored in `detection/optuna/studies.db` and the best configuration in `detection/optuna/best_params_lejepa.json`; the test split is only read by `retrain_best`. The final 30-epoch training of both backbones uses that configuration, so the comparison differs only in the pretrained backbone. The evaluation (test) split is the primary benchmark; the training split is scored only for diagnostics (precision, recall, F1, mAP50, mAP50-95).

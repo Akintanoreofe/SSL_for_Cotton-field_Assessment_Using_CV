@@ -14,7 +14,15 @@ from typing import Callable, Dict, List, Optional, Sequence, Union
 
 from .core_evaluation import DetectionEvalConfig, ProbeDatasetSpec, find_annotation_file
 from .core_pretraining import list_images
-from .tuning import TUNING_ARMS, TuningConfig, check_saved_detector, final_run_names, find_saved_detectors
+from .tuning import (
+    FROZEN,
+    TUNING_ARMS,
+    TuningConfig,
+    check_backbone_state,
+    check_saved_detector,
+    final_run_names,
+    find_saved_detectors,
+)
 
 PathLike = Union[str, Path]
 DEFAULT_CONDITIONS = ("foliated", "defoliated")
@@ -148,7 +156,7 @@ def prompt_saved_detectors(
     input_fn: Callable[[str], str] = input,
     max_attempts: int = 5,
 ) -> Dict[str, Path]:
-    """Find the saved fine-tuned YOLO detectors, asking for any that is missing.
+    """Find the saved frozen- and fine-tuned-backbone detectors, asking for any that is missing.
 
     Order per model: the path given in ``defaults``, then the runs saved in
     ``cfg.runs_dir`` (:func:`lejepa_cotton.tuning.find_saved_detectors`), then
@@ -161,8 +169,9 @@ def prompt_saved_detectors(
     tcfg : TuningConfig
         Supplies the final-training seeds.
     defaults : dict of str to path or None, default=None
-        Known detector per arm for the first seed, e.g.
-        ``{"lejepa_init": "best.pt", "coco_init": None}``.
+        Known detectors for the first seed. Keys are ``"lejepa_init"`` and
+        ``"coco_init"`` (fine-tuned backbone), ``"lejepa_init_frozen"`` and
+        ``"coco_init_frozen"`` (frozen backbone).
     input_fn : callable, default=input
         Prompt function (replaceable for tests).
     max_attempts : int, default=5
@@ -182,12 +191,14 @@ def prompt_saved_detectors(
         If a model is still missing after ``max_attempts``.
     """
     defaults = defaults or {}
-    if set(defaults) - set(TUNING_ARMS):
-        raise ValueError(f"Unknown arms {sorted(set(defaults) - set(TUNING_ARMS))}; expected {list(TUNING_ARMS)}.")
+    known = [*TUNING_ARMS, *(f"{arm}_frozen" for arm in TUNING_ARMS)]
+    if set(defaults) - set(known):
+        raise ValueError(f"Unknown detectors {sorted(set(defaults) - set(known))}; expected {known}.")
     saved = find_saved_detectors(cfg, tcfg)
     chosen: Dict[str, Path] = {}
-    for name, (arm, seed) in final_run_names(tcfg).items():
-        default = defaults.get(arm) if seed == tcfg.seeds[0] else None
+    for name, (arm, seed, backbone) in final_run_names(tcfg).items():
+        key = f"{arm}_frozen" if backbone == FROZEN else arm
+        default = defaults.get(key) if seed == tcfg.seeds[0] else None
         if default is None and name in saved:
             chosen[name] = saved[name]
             continue
@@ -196,7 +207,7 @@ def prompt_saved_detectors(
             if path is None:
                 if attempt == max_attempts:
                     raise RuntimeError(f"No saved model for {name} after {max_attempts} attempts.")
-                answer = input_fn(f"No saved {ARM_LABELS[arm]} detector for {name}. "
+                answer = input_fn(f"No saved {ARM_LABELS[arm]} detector with a {backbone} backbone ({name}). "
                                   "Path to its best.pt, or type 'train' to train it: ")
                 if str(answer).strip().lower() == "train":
                     print(f"[{name}] will be trained.")
@@ -206,13 +217,14 @@ def prompt_saved_detectors(
                     continue
             try:
                 finished, description = check_saved_detector(path, cfg)
+                evidence = check_backbone_state(path, cfg, arm, backbone)
             except (FileNotFoundError, ValueError) as error:
                 print(f"  {error}")
                 path = None
                 continue
             if not finished:
                 print(f"WARNING: training of {path} was interrupted; its scores may be too low.")
-            print(f"[{name}] using {path} ({description})")
+            print(f"[{name}] using {path} ({description}; backbone: {evidence})")
             chosen[name] = path
             break
     return chosen
