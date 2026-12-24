@@ -14,6 +14,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import pandas as pd
+import plotly.io
 import torch
 from torch.utils.data import DataLoader
 
@@ -21,6 +22,7 @@ from .core_evaluation import (
     BackboneEmbedder,
     CountedImageDataset,
     DetectionEvalConfig,
+    FINETUNED_SUFFIX,
     ProbeEvalConfig,
     build_probe_loaders,
     build_backbone_for_variant,
@@ -33,7 +35,6 @@ from .core_evaluation import (
     extract_embeddings,
     finetune_detector,
     fit_probe_variant,
-    predict,
     save_box_predictions,
     prepare_detection_split,
     subset_metadata,
@@ -52,14 +53,18 @@ from .core_pretraining import (
     select_device,
 )
 from .visualization import (
+    save_confusion_comparison,
     save_confusion_matrix,
     save_detection_curves,
     save_detection_overlays,
     save_metric_bars,
+    save_metric_comparison,
     save_pca_2d,
     save_pca_2d_values,
     save_pca_3d,
     save_pca_3d_values,
+    save_pca_comparison,
+    save_pca_comparison_3d,
     save_pretraining_loss_curves,
     save_probe_loss_curves,
 )
@@ -404,7 +409,7 @@ def probe_condition_plots(cfg: ProbeEvalConfig) -> Dict[str, List[Path]]:
     for condition in conditions:
         names = [f"probe_metrics_{condition}.png"]
         for stem in ("confusion", "pca2d", "pca2d_bolls"):
-            names += [f"{stem}_{variant}_{condition}.png" for variant in cfg.variants]
+            names += [f"{stem}_{variant}_{condition}.png" for variant in cfg.models]
         figures[condition] = [plots_dir / name for name in names if (plots_dir / name).exists()]
     return figures
 
@@ -468,7 +473,11 @@ def run_detection_pca(cfg: DetectionEvalConfig, split: Optional[str] = None,
 
 
 def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
-    """Train a frozen-backbone GAP linear probe per variant and compare them.
+    """Score a linear probe on the GAP features of every model and compare them.
+
+    Models are the pretrained backbones (``cfg.variants``) and, when
+    ``cfg.finetuned_weights`` is given, the same backbones after fine-tuning
+    on boll detection. Linear heads are trained once and then reused.
 
     Parameters
     ----------
@@ -478,10 +487,12 @@ def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
     Returns
     -------
     pandas.DataFrame
-        One row per variant with accuracy and macro F1. With several datasets
+        One row per model with accuracy and macro F1. With several datasets
         one probe is trained on the pooled data; scores, confusion matrices
         and PCA plots are written for each dataset as well as for the pool
-        (see :func:`probe_condition_plots`).
+        (see :func:`probe_condition_plots`), and side-by-side figures of the
+        datasets are saved (see :func:`probe_comparison_plots` and
+        :func:`probe_comparison_3d`).
     """
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
     device = select_device(cfg.device)
@@ -489,15 +500,18 @@ def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
     train_loader, test_loader = build_probe_loaders(cfg)
     meta = subset_metadata(test_loader)
     conditions = meta["conditions"]
-    condition_names = list(dict.fromkeys(conditions))
+    condition_names = [source.condition for source in cfg.sources if source.condition in conditions]
     counts, count_source = resolve_probe_counts(cfg, meta)
     pd.DataFrame({"image": meta["paths"], "condition": conditions, "boll_count": counts}).to_csv(
         cfg.output_dir / "probe_test_images.csv", index=False)
     hover = [f"{Path(p).name} ({c})" for p, c in zip(meta["paths"], conditions)]
-    rows, histories = [], {}
-    for variant in cfg.variants:
+    rows, histories, results = [], {}, {}
+    for variant in cfg.models:
         probe, histories[variant] = fit_probe_variant(variant, cfg, train_loader, test_loader)
-        predictions, labels, _ = predict(probe, test_loader, device)
+        features, labels = extract_embeddings(probe, test_loader)
+        with torch.no_grad():
+            predictions = probe.classifier(torch.as_tensor(features, device=device)).argmax(dim=1).cpu().numpy()
+        results[variant] = {"features": features, "labels": labels, "predictions": predictions}
         summary = classification_summary(labels, predictions, cfg.class_names)
         print(f"\n[{variant}] linear probe on test split\n{summary['report']}")
         row = {"variant": variant, "accuracy": summary["accuracy"], "macro_f1": summary["macro_f1"]}
@@ -517,8 +531,7 @@ def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
         histories[variant].to_csv(cfg.output_dir / f"probe_history_{variant}.csv", index=False)
         save_confusion_matrix(summary["confusion"], cfg.class_names, f"{display_name}\nconfusion matrix",
                               plots_dir / f"confusion_{variant}.png")
-        features, feature_labels = extract_embeddings(probe, test_loader)
-        names = [cfg.class_names[i] for i in feature_labels]
+        names = [cfg.class_names[i] for i in labels]
         save_pca_2d(features, names, f"{display_name}: GAP features (test)", plots_dir / f"pca2d_{variant}.png",
                     legend_title="plot status")
         save_pca_3d(features, names, f"{display_name}: GAP features (test)", plots_dir / f"pca3d_{variant}.html",
@@ -544,7 +557,93 @@ def run_probe_evaluation(cfg: ProbeEvalConfig) -> pd.DataFrame:
             save_metric_bars(summary_frame[["variant", *columns]].rename(columns=columns), PROBE_METRICS,
                              f"Plot-status linear probe on the {condition} dataset: LeJEPA vs COCO",
                              plots_dir / f"probe_metrics_{condition}.png")
+        save_probe_comparison(cfg, summary_frame, results, conditions, counts, hover)
     return summary_frame
+
+
+def _states(cfg: ProbeEvalConfig, variant: str) -> Dict[str, str]:
+    """Row label to model name for one backbone: pretrained (frozen) and, when saved, fine-tuned."""
+    states = {"frozen (pretrained)": variant}
+    if variant + FINETUNED_SUFFIX in cfg.models:
+        states["fine-tuned"] = variant + FINETUNED_SUFFIX
+    return states
+
+
+def save_probe_comparison(cfg: ProbeEvalConfig, summary: pd.DataFrame, results: Dict[str, dict],
+                          conditions: np.ndarray, counts: np.ndarray, hover: Sequence[str]) -> None:
+    """Write the figures that put the datasets side by side.
+
+    Every figure has one column per dataset. Per backbone, the rows are the
+    frozen pretrained backbone and the backbone after fine-tuning. The PCA of
+    each panel is fitted on that panel's images, so cluster separation can be
+    compared between panels but axis positions cannot.
+
+    Parameters
+    ----------
+    cfg : ProbeEvalConfig
+        Probe configuration.
+    summary : pandas.DataFrame
+        Output table of :func:`run_probe_evaluation`.
+    results : dict of str to dict
+        Model name to test ``features``, ``labels`` and ``predictions``.
+    conditions : numpy.ndarray
+        Dataset (condition) name per test image.
+    counts : numpy.ndarray
+        Boll count per test image (``NaN`` = unknown).
+    hover : sequence of str
+        Hover text per test image for the 3-D plots.
+    """
+    plots_dir, hover = cfg.output_dir / "plots", np.asarray(hover)
+    columns = [source.condition for source in cfg.sources if source.condition in conditions]
+    save_metric_comparison(summary, columns, PROBE_METRICS, plots_dir / "compare_metrics.png")
+    for variant in cfg.variants:
+        panels = {}
+        for state, model in _states(cfg, variant).items():
+            result = results[model]
+            for condition in columns:
+                mask = conditions == condition
+                panels[state, condition] = {
+                    "features": result["features"][mask], "counts": counts[mask], "hover": hover[mask],
+                    "names": np.asarray(cfg.class_names)[result["labels"][mask]],
+                    "confusion": classification_summary(result["labels"][mask], result["predictions"][mask],
+                                                        cfg.class_names)["confusion"]}
+        title = display_variant_name(variant)
+        save_confusion_comparison(panels, cfg.class_names, f"{title}: confusion matrices",
+                                  plots_dir / f"compare_confusion_{variant}.png")
+        if min(len(p["features"]) for p in panels.values()) < MIN_PCA_SAMPLES:
+            print(f"[{variant}] too few test images in a dataset, side-by-side PCA skipped.")
+            continue
+        save_pca_comparison(panels, cfg.class_names, f"{title}: PCA by plot status",
+                            plots_dir / f"compare_pca2d_{variant}.png")
+        if np.isfinite(counts).any():
+            save_pca_comparison(panels, cfg.class_names, f"{title}: PCA by boll count",
+                                plots_dir / f"compare_pca2d_bolls_{variant}.png", by_count=True)
+        save_pca_comparison_3d(panels, cfg.class_names, f"{title}: 3-D PCA",
+                               plots_dir / f"compare_pca3d_{variant}.html")
+
+
+def probe_comparison_plots(cfg: ProbeEvalConfig) -> List[Path]:
+    """Existing side-by-side PNG figures of :func:`run_probe_evaluation`, in display order."""
+    names = ["compare_metrics.png"] + [f"compare_{stem}_{variant}.png" for variant in cfg.variants
+                                       for stem in ("confusion", "pca2d", "pca2d_bolls")]
+    return [path for path in (cfg.output_dir / "plots" / name for name in names) if path.exists()]
+
+
+def probe_comparison_3d(cfg: ProbeEvalConfig) -> Dict[str, "plotly.graph_objects.Figure"]:
+    """Load the side-by-side interactive 3-D PCA figures, e.g. to ``show()`` them in a notebook.
+
+    Parameters
+    ----------
+    cfg : ProbeEvalConfig
+        Probe configuration already evaluated.
+
+    Returns
+    -------
+    dict of str to plotly.graph_objects.Figure
+        Variant name to its figure.
+    """
+    paths = {variant: cfg.output_dir / "plots" / f"compare_pca3d_{variant}.json" for variant in cfg.variants}
+    return {variant: plotly.io.read_json(path) for variant, path in paths.items() if path.exists()}
 
 
 def resolve_probe_counts(cfg: ProbeEvalConfig, meta: Dict[str, np.ndarray]) -> Tuple[np.ndarray, str]:

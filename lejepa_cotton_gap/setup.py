@@ -32,5 +32,5 @@ setup(
         "pyyaml",
         "tqdm",
     ],
-    extras_require={"notebook": ["jupyter", "ipykernel"]},
+    extras_require={"notebook": ["jupyter", "ipykernel", "nbformat"]},
 )

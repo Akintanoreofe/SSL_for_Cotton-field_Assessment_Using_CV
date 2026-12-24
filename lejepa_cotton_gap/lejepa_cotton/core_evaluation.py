@@ -65,7 +65,10 @@ VARIANT_DISPLAY_NAMES = {
     "coco": "COCO-Pretrained Backbone (full model)",
     "coco_backbone": "COCO-Pretrained Backbone",
     "scratch": "Scratch Backbone",
+    "lejepa_finetuned": "LeJEPA Backbone, Fine-Tuned on Boll Detection",
+    "coco_finetuned": "COCO Backbone, Fine-Tuned on Boll Detection",
 }
+FINETUNED_SUFFIX = "_finetuned"
 
 
 def display_variant_name(variant: str) -> str:
@@ -1696,6 +1699,14 @@ class ProbeEvalConfig:
         (with a warning) when the file does not exist yet.
     count_conf : float, default=0.25
         Confidence threshold for those detector counts.
+    finetuned_weights : dict of str to path, default={}
+        Variant to fine-tuned detector (``best.pt``). Its backbone is probed as
+        an extra model ``<variant>_finetuned`` next to the pretrained one, to
+        compare the features before and after fine-tuning on boll detection.
+        Files that do not exist are skipped.
+    reuse_heads : bool, default=True
+        Load a linear head saved in ``<output_dir>/heads`` instead of training
+        it again, as long as backbone, images and settings are unchanged.
     label_mapping : dict of str to int
         String label to class index.
     variants : tuple of str, default=("lejepa", "coco")
@@ -1739,6 +1750,8 @@ class ProbeEvalConfig:
     datasets: Optional[Sequence[ProbeDatasetSpec]] = None
     count_weights: Optional[Path] = None
     count_conf: float = 0.25
+    finetuned_weights: Dict[str, Path] = field(default_factory=dict)
+    reuse_heads: bool = True
     label_mapping: Dict[str, int] = field(
         default_factory=lambda: {"headland": 0, "between_plots": 1, "in_plot": 2})
     variants: Tuple[str, ...] = ("lejepa", "coco")
@@ -1768,6 +1781,20 @@ class ProbeEvalConfig:
         self.count_weights = Path(self.count_weights) if self.count_weights else None
         self.output_dir = Path(self.output_dir)
         self.variants = tuple(validate_variant(v) for v in self.variants)
+        self.finetuned_weights = {v: Path(p) for v, p in self.finetuned_weights.items() if p is not None}
+        unknown = set(self.finetuned_weights) - set(self.variants)
+        if unknown:
+            raise ValueError(f"finetuned_weights has {sorted(unknown)}, which are not in variants {self.variants}.")
+
+    @property
+    def models(self) -> Tuple[str, ...]:
+        """tuple of str : Every probed model: each variant, followed by its fine-tuned version when saved."""
+        names = []
+        for variant in self.variants:
+            names.append(variant)
+            if variant in self.finetuned_weights and self.finetuned_weights[variant].is_file():
+                names.append(variant + FINETUNED_SUFFIX)
+        return tuple(names)
 
     @property
     def sources(self) -> List[ProbeDatasetSpec]:
@@ -2038,14 +2065,38 @@ def train_linear_probe(probe: LinearProbe, train_loader: DataLoader, test_loader
     return pd.DataFrame(records)
 
 
+def probe_fingerprint(probe: LinearProbe, variant: str, cfg: ProbeEvalConfig, train_loader: DataLoader,
+                      test_loader: DataLoader) -> str:
+    """Digest of everything that determines a trained head: backbone, images, labels and settings.
+
+    Image folders may move; file names, sizes, labels and conditions must stay the same.
+    """
+    digest = hashlib.md5()
+    for name, tensor in probe.backbone.state_dict().items():
+        digest.update(name.encode())
+        digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+    settings = [cfg.epochs_for(variant), cfg.lr, cfg.weight_decay, cfg.dropout, cfg.batch_size, cfg.image_size,
+                cfg.seed, list(cfg.scales), sorted(cfg.label_mapping.items())]
+    for loader in (train_loader, test_loader):  # the test images select the best epoch
+        base, indices = loader.dataset.dataset, loader.dataset.indices
+        settings.append([(base.conditions[i], base.samples[i][0].name, base.samples[i][0].stat().st_size,
+                          int(base.samples[i][1])) for i in indices])
+    digest.update(json.dumps(settings).encode())
+    return digest.hexdigest()
+
+
 def fit_probe_variant(variant: str, cfg: ProbeEvalConfig, train_loader: DataLoader,
                       test_loader: DataLoader) -> Tuple[LinearProbe, pd.DataFrame]:
-    """Build and train the linear probe of one variant.
+    """Load the saved linear probe of a model, or train and save it the first time.
+
+    Only the linear head is stored, in ``<output_dir>/heads/<variant>.pt``. It
+    is reused while :func:`probe_fingerprint` is unchanged.
 
     Parameters
     ----------
     variant : str
-        One of :data:`VARIANTS`.
+        One of ``cfg.models``: a name of :data:`VARIANTS`, or
+        ``<variant>_finetuned`` for the backbone of a fine-tuned detector.
     cfg : ProbeEvalConfig
         Probe configuration.
     train_loader : torch.utils.data.DataLoader
@@ -2062,9 +2113,25 @@ def fit_probe_variant(variant: str, cfg: ProbeEvalConfig, train_loader: DataLoad
     """
     torch.manual_seed(cfg.seed)
     device = select_device(cfg.device)
-    backbone = build_backbone_for_variant(variant, cfg.weights)
+    if variant.endswith(FINETUNED_SUFFIX):
+        backbone = YOLOv8MultiScaleBackbone(str(cfg.finetuned_weights[variant[:-len(FINETUNED_SUFFIX)]]))
+    else:
+        backbone = build_backbone_for_variant(variant, cfg.weights)
     probe = LinearProbe(backbone, len(cfg.label_mapping), cfg.dropout, cfg.scales).to(device)
-    return probe, train_linear_probe(probe, train_loader, test_loader, cfg, device, variant)
+    head_path = cfg.output_dir / "heads" / f"{variant}.pt"
+    fingerprint = probe_fingerprint(probe, variant, cfg, train_loader, test_loader)
+    if cfg.reuse_heads and head_path.is_file():
+        saved = torch.load(head_path, map_location="cpu", weights_only=True)
+        if saved["fingerprint"] == fingerprint:
+            probe.classifier.load_state_dict(saved["head"])
+            print(f"[{variant}] using saved linear head {head_path} (no training)")
+            return probe.eval(), pd.DataFrame(saved["history"])
+        print(f"[{variant}] backbone, images or settings changed since the head was saved; training it again.")
+    history = train_linear_probe(probe, train_loader, test_loader, cfg, device, variant)
+    head_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"head": {k: v.detach().cpu() for k, v in probe.classifier.state_dict().items()},
+                "history": history.to_dict("list"), "fingerprint": fingerprint}, head_path)
+    return probe, history
 
 
 def classification_summary(labels: np.ndarray, predictions: np.ndarray,

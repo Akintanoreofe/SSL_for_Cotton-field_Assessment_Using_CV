@@ -17,7 +17,7 @@ from sklearn.metrics import auc, roc_curve
 from sklearn.preprocessing import label_binarize
 from ultralytics import YOLO
 
-from .core_evaluation import display_variant_name, load_training_log, read_yolo_labels, yolo_to_xyxy
+from .core_evaluation import FINETUNED_SUFFIX, display_variant_name, load_training_log, read_yolo_labels, yolo_to_xyxy
 from .core_pretraining import (
     IMAGENET_MEAN, IMAGENET_STD, PretrainConfig, build_pretraining_dataset, list_images, load_rgb,
 )
@@ -445,6 +445,7 @@ def save_metric_bars(summary: pd.DataFrame, metrics: Sequence[str], title: str, 
     indexed.columns = [display_variant_name(variant) for variant in indexed.columns]
     ax = indexed.plot.bar(figsize=figsize, rot=0)
     ax.set(title=title, ylabel="Score", ylim=(0, 1))
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.08), fontsize=8, ncols=1 if len(indexed.columns) < 3 else 2)
     ax.grid(True, axis="y", alpha=0.4)
     for container in ax.containers:
         ax.bar_label(container, fmt="%.3f", fontsize=8)
@@ -576,3 +577,225 @@ def save_pretraining_view_examples(cfg: PretrainConfig, out_path: Path, num_samp
                  "The prediction loss pulls the embeddings of the views in each row together.",
                  fontsize=11)
     return save_figure(fig, out_path)
+
+# Side-by-side figures: one column per dataset, one row per model state
+Panels = Dict[Tuple[str, str], dict]
+
+
+def _grid(panels: Panels) -> Tuple[List[str], List[str]]:
+    """Row (model state) and column (dataset) names of a panel dictionary, in insertion order."""
+    return list(dict.fromkeys(r for r, _ in panels)), list(dict.fromkeys(c for _, c in panels))
+
+
+def _count_range(panels: Panels) -> Tuple[float, float]:
+    """Common colour limits of the boll counts of all panels."""
+    counts = np.concatenate([p["counts"] for p in panels.values()])
+    known = counts[np.isfinite(counts)]
+    return (float(known.min()), float(known.max())) if known.size else (0.0, 1.0)
+
+
+def save_metric_comparison(summary: pd.DataFrame, conditions: Sequence[str], metrics: Sequence[str],
+                           out_path: Path) -> Path:
+    """Bar charts of the per-dataset scores, one panel per dataset with a shared axis.
+
+    Parameters
+    ----------
+    summary : pandas.DataFrame
+        One row per model with ``variant`` and ``<metric>_<condition>`` columns.
+    conditions : sequence of str
+        Dataset names (columns of the figure).
+    metrics : sequence of str
+        Metric names.
+    out_path : pathlib.Path
+        Destination ``.png``.
+
+    Returns
+    -------
+    pathlib.Path
+        The written file.
+    """
+    models = list(summary["variant"])
+    colors = plt.get_cmap("tab20").colors  # pairs: dark = frozen, light = fine-tuned
+    bases = list(dict.fromkeys(m.removesuffix(FINETUNED_SUFFIX) for m in models))
+    fig, axes = plt.subplots(1, len(conditions), figsize=(6.5 * len(conditions), 5), sharey=True, squeeze=False)
+    width = 0.8 / len(models)
+    for ax, condition in zip(axes[0], conditions):
+        for i, model in enumerate(models):
+            values = [float(summary.loc[summary["variant"] == model, f"{m}_{condition}"].iloc[0]) for m in metrics]
+            tuned = model.endswith(FINETUNED_SUFFIX)
+            label = display_variant_name(model) + ("" if tuned else " (frozen)")
+            bars = ax.bar(np.arange(len(metrics)) + (i - (len(models) - 1) / 2) * width, values, width * 0.94,
+                          color=colors[2 * bases.index(model.removesuffix(FINETUNED_SUFFIX)) + tuned], label=label)
+            ax.bar_label(bars, fmt="%.3f", fontsize=8)
+        ax.set(title=f"{condition.capitalize()} dataset", xticks=range(len(metrics)), xticklabels=metrics, ylim=(0, 1.05))
+        ax.grid(True, axis="y", alpha=0.4)
+        ax.set_axisbelow(True)
+    axes[0][0].set_ylabel("Score")
+    fig.suptitle("Plot-status classification")
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout(rect=(0, 0.12, 1, 1))
+    fig.legend(handles, labels, loc="lower center", ncols=2, fontsize=9)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return out_path
+
+
+def save_confusion_comparison(panels: Panels, class_names: Sequence[str], title: str, out_path: Path) -> Path:
+    """Confusion matrices side by side, coloured by the share of each true class.
+
+    Parameters
+    ----------
+    panels : dict
+        ``(model state, dataset)`` to a dictionary holding ``confusion`` (rows true, columns predicted).
+    class_names : sequence of str
+        Names ordered by class index.
+    title : str
+        Figure title.
+    out_path : pathlib.Path
+        Destination ``.png``.
+
+    Returns
+    -------
+    pathlib.Path
+        The written file.
+    """
+    rows, columns = _grid(panels)
+    fig, axes = plt.subplots(len(rows), len(columns), figsize=(5.5 * len(columns), 4.6 * len(rows)), squeeze=False)
+    for (row, column), panel in panels.items():
+        ax, confusion = axes[rows.index(row)][columns.index(column)], panel["confusion"]
+        share = confusion / np.clip(confusion.sum(axis=1, keepdims=True), 1, None)
+        ax.imshow(share, cmap="Blues", vmin=0, vmax=1)
+        ticks = range(len(class_names))
+        ax.set(xticks=ticks, yticks=ticks, xticklabels=class_names, yticklabels=class_names, xlabel="Predicted",
+               ylabel="True", title=f"{column} | {row}\naccuracy {np.trace(confusion) / max(confusion.sum(), 1):.3f}")
+        for (i, j), value in np.ndenumerate(confusion):
+            ax.text(j, i, f"{int(value)}\n{share[i, j]:.0%}", ha="center", va="center",
+                    color="white" if share[i, j] > 0.5 else "black")
+    fig.suptitle(title)
+    return save_figure(fig, out_path, dpi=150)
+
+
+def save_pca_comparison(panels: Panels, class_names: Sequence[str], title: str, out_path: Path,
+                        by_count: bool = False) -> Path:
+    """2-D PCA scatters side by side, coloured by plot status or boll count.
+
+    The PCA is fitted separately in every panel; colours mean the same in all panels.
+
+    Parameters
+    ----------
+    panels : dict
+        ``(model state, dataset)`` to ``features``, ``names`` (class per row) and ``counts``.
+    class_names : sequence of str
+        Names ordered by class index.
+    title : str
+        Figure title.
+    out_path : pathlib.Path
+        Destination ``.png``.
+    by_count : bool, default=False
+        Colour by boll count instead of plot status.
+
+    Returns
+    -------
+    pathlib.Path
+        The written file.
+    """
+    rows, columns = _grid(panels)
+    low, high = _count_range(panels)
+    fig, axes = plt.subplots(len(rows), len(columns), figsize=(6 * len(columns), 5 * len(rows)), squeeze=False,
+                             layout="constrained")
+    points = None
+    for (row, column), panel in panels.items():
+        ax = axes[rows.index(row)][columns.index(column)]
+        coords, explained = pca_project(panel["features"], 2)
+        if by_count:
+            known = np.isfinite(panel["counts"])
+            ax.scatter(*coords[~known].T, s=14, c="lightgrey")
+            points = ax.scatter(*coords[known].T, s=20, c=panel["counts"][known], cmap="viridis", vmin=low, vmax=high)
+        else:
+            for i, name in enumerate(class_names):
+                ax.scatter(*coords[panel["names"] == name].T, s=20, alpha=0.75, color=f"C{i % 10}", label=name)
+        ax.set(title=f"{column} | {row} (n={len(coords)})", xlabel=f"PC1 ({explained[0]:.1f}%)",
+               ylabel=f"PC2 ({explained[1]:.1f}%)")
+        ax.grid(True, linestyle="--", alpha=0.4)
+    if by_count:
+        fig.colorbar(points, ax=axes, label="bolls per image", shrink=0.7)
+    else:
+        fig.legend(*axes[0][0].get_legend_handles_labels(), loc="outside lower center", ncols=len(class_names),
+                   title="plot status")
+    fig.suptitle(title)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return out_path
+
+
+def save_pca_comparison_3d(panels: Panels, class_names: Sequence[str], title: str, out_path: Path) -> Path:
+    """Interactive 3-D PCA scatters side by side, with buttons to colour by plot status or boll count.
+
+    Parameters
+    ----------
+    panels : dict
+        ``(model state, dataset)`` to ``features``, ``names``, ``counts`` and ``hover``.
+    class_names : sequence of str
+        Names ordered by class index.
+    title : str
+        Figure title.
+    out_path : pathlib.Path
+        Destination ``.html``; a ``.json`` with the same stem is written for display in a notebook.
+
+    Returns
+    -------
+    pathlib.Path
+        The written HTML file.
+    """
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    rows, columns = _grid(panels)
+    low, high = _count_range(panels)
+    palette = px.colors.qualitative.D3
+    fig = make_subplots(
+        rows=len(rows), cols=len(columns), specs=[[{"type": "scene"}] * len(columns)] * len(rows),
+        subplot_titles=[f"{column} | {row}" for row in rows for column in columns],
+        horizontal_spacing=0.02, vertical_spacing=0.06)
+    status_traces, first = [], True
+    for (row, column), panel in panels.items():
+        coords, explained = pca_project(panel["features"], 3)
+        place = {"row": rows.index(row) + 1, "col": columns.index(column) + 1}
+        # Plain lists keep the figure readable by older plotly.js versions bundled with notebook viewers.
+        text = [f"{h}<br>{n}<br>bolls: {c:g}" for h, n, c in zip(panel["hover"], panel["names"], panel["counts"])]
+        for i, name in enumerate(class_names):
+            chosen = np.flatnonzero(panel["names"] == name)
+            x, y, z = coords[chosen].T.tolist()
+            fig.add_trace(go.Scatter3d(
+                x=x, y=y, z=z, mode="markers", name=name, legendgroup=name, showlegend=first,
+                text=[text[k] for k in chosen], hoverinfo="text",
+                marker={"size": 3, "color": palette[i % len(palette)], "opacity": 0.8}), **place)
+            status_traces.append(True)
+        x, y, z = coords.T.tolist()
+        fig.add_trace(go.Scatter3d(
+            x=x, y=y, z=z, mode="markers", showlegend=False, visible=False, text=text, hoverinfo="text",
+            marker={"size": 3, "opacity": 0.85, "colorscale": "Viridis", "cmin": low, "cmax": high,
+                    "color": [float(c) if np.isfinite(c) else None for c in panel["counts"]],
+                    "showscale": first, "colorbar": {"title": "bolls per image", "len": 0.6}}), **place)
+        status_traces.append(False)
+        fig.update_scenes(xaxis_title=f"PC1 ({explained[0]:.0f}%)", yaxis_title=f"PC2 ({explained[1]:.0f}%)",
+                          zaxis_title=f"PC3 ({explained[2]:.0f}%)",
+                          camera_eye={"x": 1.6, "y": 1.6, "z": 1.2}, **place)
+        first = False
+    fig.update_layout(
+        title=title, height=80 + 480 * len(rows), margin={"l": 0, "r": 0, "t": 130, "b": 0},
+        legend={"title": "plot status", "itemsizing": "constant"},
+        updatemenus=[{"type": "buttons", "direction": "right", "x": 1, "xanchor": "right", "y": 1.05,
+                      "yanchor": "bottom", "buttons": [
+                          {"label": "Plot status", "method": "update", "args": [{"visible": status_traces}]},
+                          {"label": "Boll count", "method": "update",
+                           "args": [{"visible": [not s for s in status_traces]}]}]}])
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.write_html(str(out_path), include_plotlyjs="cdn")
+    fig.write_json(str(out_path.with_suffix(".json")))
+    return out_path
