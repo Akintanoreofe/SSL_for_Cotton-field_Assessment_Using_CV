@@ -66,6 +66,8 @@ from .pipeline import (
     run_pretraining,
     run_probe_evaluation,
     run_probe_roc,
+    probe_comparison_3d,
+    probe_comparison_plots,
     probe_condition_plots,
 )
 from .predict_video import predict_video
@@ -102,6 +104,8 @@ __all__ = [
     "ProbeEvalConfig",
     "prompt_classification_datasets",
     "prompt_saved_detectors",
+    "probe_comparison_3d",
+    "probe_comparison_plots",
     "probe_condition_plots",
     "best_params_path",
     "final_run_names",

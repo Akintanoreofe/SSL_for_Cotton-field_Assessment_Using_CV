@@ -126,3 +126,37 @@ def test_probe_writes_result_and_pca_plots_for_each_dataset(tmp_path):
         assert [p.name for p in paths] == [f"probe_metrics_{condition}.png", f"confusion_scratch_{condition}.png",
                                            f"pca2d_scratch_{condition}.png", f"pca2d_bolls_scratch_{condition}.png"]
         assert (cfg.output_dir / "plots" / f"pca3d_bolls_scratch_{condition}.html").exists()
+
+
+def test_heads_are_reused_and_finetuned_backbones_compared_side_by_side(tmp_path, monkeypatch, capsys):
+    from lejepa_cotton import core_evaluation, probe_comparison_3d, probe_comparison_plots
+
+    datasets = {c: make_plot_status_dataset(tmp_path / c, c, seed=i) for i, c in enumerate(("foliated", "defoliated"))}
+    stock = save_detector(tmp_path / "yolov8n.pt", classes=80)
+    detector = save_detector(tmp_path / "best.pt")
+
+    def make(**changes):
+        options = dict(output_dir=tmp_path / "out", datasets=datasets, variants=("coco",), image_size=64, epochs=2,
+                       coco_epochs=2, log_every=0, device="cpu", finetuned_weights={"coco": detector},
+                       weights=WeightSources(tmp_path / "none.pth", coco_weights=str(stock)))
+        return ProbeEvalConfig(**{**options, **changes})
+
+    trained = []
+    original = core_evaluation.train_linear_probe
+    monkeypatch.setattr(core_evaluation, "train_linear_probe", lambda *a: trained.append(a[-1]) or original(*a))
+    first = run_probe_evaluation(make())
+    assert trained == ["coco", "coco_finetuned"] == list(first["variant"])
+    second = run_probe_evaluation(make())
+    assert len(trained) == 2 and first.equals(second)          # loaded, same scores
+    save_detector(detector)                                    # a different fine-tuned model
+    run_probe_evaluation(make())
+    assert trained[2:] == ["coco_finetuned"]
+    run_probe_evaluation(make(lr=0.001))
+    assert len(trained) == 5
+    assert [p.name for p in probe_comparison_plots(make())] == [
+        "compare_metrics.png", "compare_confusion_coco.png", "compare_pca2d_coco.png", "compare_pca2d_bolls_coco.png"]
+    figure = probe_comparison_3d(make())["coco"]
+    assert [a.text for a in figure.layout.annotations] == [
+        "foliated | frozen (pretrained)", "defoliated | frozen (pretrained)",
+        "foliated | fine-tuned", "defoliated | fine-tuned"]
+    assert make(finetuned_weights={"coco": tmp_path / "missing.pt"}).models == ("coco",)
