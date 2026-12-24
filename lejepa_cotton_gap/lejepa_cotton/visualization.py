@@ -578,6 +578,48 @@ def save_pretraining_view_examples(cfg: PretrainConfig, out_path: Path, num_samp
                  fontsize=11)
     return save_figure(fig, out_path)
 
+def save_detection_comparison(tables: Dict[str, pd.DataFrame], metrics: Sequence[str], title: str,
+                              out_path: Path) -> Path:
+    """Detection scores side by side, one panel per backbone state with a shared axis.
+
+    Parameters
+    ----------
+    tables : dict of str to pandas.DataFrame
+        Backbone state to its :func:`lejepa_cotton.tuning.detection_table` (seeds are averaged).
+    metrics : sequence of str
+        Metric columns to draw.
+    title : str
+        Figure title.
+    out_path : pathlib.Path
+        Destination ``.png``.
+
+    Returns
+    -------
+    pathlib.Path
+        The written file.
+    """
+    fig, axes = plt.subplots(1, len(tables), figsize=(7 * len(tables), 5), sharey=True, squeeze=False)
+    for ax, (state, table) in zip(axes[0], tables.items()):
+        means = table.groupby("model", sort=False)[list(metrics)].mean()
+        width = 0.8 / len(means)
+        for i, (model, values) in enumerate(means.iterrows()):
+            bars = ax.bar(np.arange(len(metrics)) + (i - (len(means) - 1) / 2) * width, values, width * 0.94,
+                          color=f"C{i}", label=model)
+            ax.bar_label(bars, fmt="%.3f", fontsize=8)
+        ax.set(title=f"{state.capitalize()} backbone", xticks=range(len(metrics)), xticklabels=metrics, ylim=(0, 1.05))
+        ax.grid(True, axis="y", alpha=0.4)
+        ax.set_axisbelow(True)
+    axes[0][0].set_ylabel("Score")
+    fig.suptitle(title)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    fig.legend(*axes[0][0].get_legend_handles_labels(), loc="lower center", ncols=2, fontsize=9)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return out_path
+
+
 # Side-by-side figures: one column per dataset, one row per model state
 Panels = Dict[Tuple[str, str], dict]
 

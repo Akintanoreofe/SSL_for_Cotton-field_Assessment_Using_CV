@@ -32,15 +32,20 @@ from .core_evaluation import (
 from .core_pretraining import list_images, load_rgb, select_device
 from .nms_tuning import tuning_nms
 from .tuning import (
+    BACKBONE_STATES,
     FINAL_EVAL_CONF,
+    FINETUNED,
+    FROZEN,
     TUNING_ARMS,
     TUNING_MAX_NMS,
     TUNING_NMS_MAX_TIME_IMG,
     TUNING_NMS_ON_CPU,
     TuningConfig,
+    detection_table,
     evaluation_split,
     final_run_name,
     scored_weights,
+    select_backbone,
     tuning_max_det,
 )
 
@@ -166,7 +171,7 @@ def image_scores(record: dict) -> Dict[str, float]:
 
 
 def save_overlap_examples(predictions: Dict[str, Dict[str, dict]], image_dir: Path, table: pd.DataFrame,
-                          out_path: Path, ocfg: OverlapConfig) -> Optional[Path]:
+                          out_path: Path, ocfg: OverlapConfig, backbone: str = FINETUNED) -> Optional[Path]:
     """Figure: one row per overlap image, one column per model, with per-image metrics.
 
     Truth boxes are green, predictions red. Images with the most overlapping
@@ -195,19 +200,28 @@ def save_overlap_examples(predictions: Dict[str, Dict[str, dict]], image_dir: Pa
             ax.set_title(f"{display_variant_name(TUNING_ARMS[arm])} | {name}\n"
                          f"P={s['precision']:.2f} R={s['recall']:.2f} F1={s['f1']:.2f} "
                          f"(TP {record['tp']}, FP {record['fp']}, FN {record['fn']})", fontsize=8)
-    fig.suptitle("Overlapping / occluded boxes: truth (green) vs prediction (red)")
+    fig.suptitle(f"Detection with {backbone} backbone\n"
+                 "Overlapping / occluded boxes: truth (green) vs prediction (red)")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     return out_path
 
 
-def _final_weights(cfg: DetectionEvalConfig, arm: str, seed: int, runs: Optional[pd.DataFrame] = None) -> Path:
+def _final_weights(cfg: DetectionEvalConfig, arm: str, seed: int, runs: Optional[pd.DataFrame] = None,
+                   backbone: str = FINETUNED) -> Path:
     """Detector scored for an arm: the file recorded in ``runs``, else the default final-run path."""
-    name = final_run_name(arm, seed)
+    name = final_run_name(arm, seed, backbone)
     if runs is not None and "weights" in runs:
-        return scored_weights(runs)[name]
+        return scored_weights(runs, backbone)[name]
     return cfg.runs_dir / name / "weights" / "best.pt"
+
+
+def analysis_dir(cfg: DetectionEvalConfig, backbone: str) -> Path:
+    """Output folder: ``analysis/`` for fine-tuned backbones, ``analysis/frozen/`` for frozen ones."""
+    folder = cfg.output_dir / "analysis" / ("frozen" if backbone == FROZEN else "")
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 def _markdown(table: pd.DataFrame) -> str:
@@ -219,12 +233,13 @@ def _markdown(table: pd.DataFrame) -> str:
 
 def overlap_comparison(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConfig(),
                        ocfg: OverlapConfig = OverlapConfig(),
-                       runs: Optional[pd.DataFrame] = None) -> Dict[str, object]:
+                       runs: Optional[pd.DataFrame] = None,
+                       backbone: str = FINETUNED) -> Dict[str, object]:
     """Compare LeJEPA and COCO backbones on overlapping/occluded evaluation images.
 
     ``runs`` (output of :func:`lejepa_cotton.tuning.retrain_best`) tells which
     detector file was evaluated per arm; without it the final runs in
-    ``cfg.runs_dir`` are used.
+    ``cfg.runs_dir`` are used. ``backbone`` selects the frozen or fine-tuned detectors.
 
     Returns
     -------
@@ -236,8 +251,7 @@ def overlap_comparison(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConf
     """
     split = evaluation_split(cfg)
     device = ultralytics_device(select_device(cfg.device))
-    folder = cfg.output_dir / "analysis"
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = analysis_dir(cfg, backbone)
     data_yaml, table = build_overlap_subset(cfg.split_dir, split, folder / "overlap_subset", ocfg)
     table.to_csv(folder / "overlap_images.csv", index=False)
     names = table.loc[table["overlap"], "image"].tolist()
@@ -250,10 +264,10 @@ def overlap_comparison(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConf
     max_det = tuning_max_det(cfg)
     rows, predictions, occlusion = [], {}, []
     for arm in TUNING_ARMS:
-        weights = _final_weights(cfg, arm, seed, runs)
+        weights = _final_weights(cfg, arm, seed, runs, backbone)
         # Same scoped NMS patch as final scoring: no time limit (it silently drops detections) and CPU NMS on MPS.
         with tuning_nms(TUNING_MAX_NMS, TUNING_NMS_MAX_TIME_IMG, TUNING_NMS_ON_CPU) as timeouts:
-            scores = validate_detector(weights, data_yaml, cfg, f"overlap_{arm}", device, split="val",
+            scores = validate_detector(weights, data_yaml, cfg, f"overlap_{final_run_name(arm, seed, backbone)}", device, split="val",
                                        conf=FINAL_EVAL_CONF, max_det=max_det)
             predictions[arm] = predict_images(weights, image_dir, label_dir, names, ocfg, cfg.image_size, device)
         if timeouts.count:
@@ -275,8 +289,9 @@ def overlap_comparison(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConf
     metrics.to_csv(folder / "overlap_metrics.csv")
     occ_table.to_csv(folder / "overlap_occlusion_recall.csv")
     per_image.to_csv(folder / "overlap_per_image_f1.csv")
-    figure = save_overlap_examples(predictions, image_dir, table, folder / "overlap_examples.png", ocfg)
-    text = _overlap_text(metrics, occ_table, wins, ocfg, split, figure, len(table))
+    figure = save_overlap_examples(predictions, image_dir, table, folder / "overlap_examples.png", ocfg,
+                                   backbone)
+    text = _overlap_text(metrics, occ_table, wins, ocfg, split, figure, len(table), backbone)
     (folder / "overlap_comparison.md").write_text(text)
     print(text)
     return {"metrics": metrics, "image_table": table, "occlusion": occ_table, "wins": wins,
@@ -284,14 +299,14 @@ def overlap_comparison(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConf
 
 
 def _overlap_text(metrics: pd.DataFrame, occ: pd.DataFrame, wins: Dict[str, int], ocfg: OverlapConfig,
-                  split: str, figure: Optional[Path], n_total: int) -> str:
+                  split: str, figure: Optional[Path], n_total: int, backbone: str = FINETUNED) -> str:
     lejepa, coco = metrics.loc["lejepa_init"], metrics.loc["coco_init"]
     shown = metrics[list(METRICS)].rename(index={a: display_variant_name(v) for a, v in TUNING_ARMS.items()})
     delta = (lejepa[list(METRICS)] - coco[list(METRICS)]).astype(float)
     better = [m for m in METRICS if delta[m] > 0.005]
     worse = [m for m in METRICS if delta[m] < -0.005]
     lines = [
-        "## LeJEPA vs COCO pretraining on overlapping / occluded objects",
+        f"## {backbone.capitalize()} backbone: LeJEPA vs COCO on overlapping / occluded objects",
         "",
         f"Evaluation set: **{split}** split. Overlap images: {int(metrics['images'].iloc[0])} of {n_total} "
         f"(a box pair has IoU >= {ocfg.iou_threshold} or a box is >= {ocfg.occlusion_threshold:.0%} covered).",
@@ -376,7 +391,7 @@ def curve_summary(run_dir: Path) -> Dict[str, float]:
     log = load_training_log(run_dir)
     train_loss = log[[c for c in log.columns if c.startswith("train/")]].sum(axis=1)
     val_loss = log[[c for c in log.columns if c.startswith("val/")]].sum(axis=1)
-    k = max(2, len(log) // 5)
+    k = min(len(log), max(2, len(log) // 5))
     map_col = "metrics/mAP50-95(B)"
     return {"epochs": len(log), "train_loss_first": float(train_loss.iloc[0]), "train_loss_last": float(train_loss.iloc[-1]),
             "train_loss_tail_drop": float(train_loss.iloc[:k].mean() - train_loss.iloc[-k:].mean()) if len(log) > k else 0.0,
@@ -425,20 +440,20 @@ def diagnose(row_train: pd.Series, row_eval: pd.Series, curves: Optional[Dict[st
 
 
 def training_diagnostics(cfg: DetectionEvalConfig, runs: pd.DataFrame,
-                         tcfg: TuningConfig = TuningConfig()) -> str:
+                         tcfg: TuningConfig = TuningConfig(), backbone: str = FINETUNED) -> str:
     """Compare training-set and evaluation-set metrics per arm and print a diagnosis.
 
     ``runs`` is the output of :func:`lejepa_cotton.tuning.retrain_best`. The
     evaluation rows are the primary benchmark; training rows are diagnostic.
     """
     device = ultralytics_device(select_device(cfg.device))
-    folder = cfg.output_dir / "analysis"
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = analysis_dir(cfg, backbone)
     seed = tcfg.seeds[0]
     split = evaluation_split(cfg)
+    runs = select_backbone(runs, backbone)
     metrics = runs[runs["seed"] == seed].set_index(["arm", "split"])[list(METRICS)]
     metrics.to_csv(folder / "train_vs_eval_metrics.csv")
-    lines = ["## Training-set diagnostic (training split vs evaluation split)", "",
+    lines = [f"## {backbone.capitalize()} backbone: training-set diagnostic (training split vs evaluation split)", "",
              f"Primary benchmark: **{split}** split. Training-split metrics are diagnostic only.", "",
              _markdown(metrics.rename(index={a: display_variant_name(v) for a, v in TUNING_ARMS.items()},
                                       level=0).round(4)), ""]
@@ -447,7 +462,7 @@ def training_diagnostics(cfg: DetectionEvalConfig, runs: pd.DataFrame,
     quality_table.to_csv(folder / "label_quality.csv")
     lines += ["Annotation statistics:", "", _markdown(quality_table.round(4)), ""]
     for arm, variant in TUNING_ARMS.items():
-        weights = _final_weights(cfg, arm, seed, runs)
+        weights = _final_weights(cfg, arm, seed, runs, backbone)
         has_log = (weights.parents[1] / "results.csv").exists()
         curves = curve_summary(weights.parents[1]) if has_log else None
         confident = confident_false_positive_rate(weights, cfg.split_dir, "train", cfg.image_size, device)
@@ -469,22 +484,25 @@ def training_diagnostics(cfg: DetectionEvalConfig, runs: pd.DataFrame,
 
 def run_final_report(cfg: DetectionEvalConfig, runs: pd.DataFrame, tcfg: TuningConfig = TuningConfig(),
                      ocfg: OverlapConfig = OverlapConfig()) -> str:
-    """Print and save the evaluation table, overlap comparison and training diagnostics.
+    """Print and save the detection results, overlap comparison and training diagnostics.
+
+    Everything is reported for the frozen and the fine-tuned backbone
+    separately, for each state present in ``runs``.
 
     Writes ``<output_dir>/analysis/final_report.md``.
     """
     split = evaluation_split(cfg)
-    folder = cfg.output_dir / "analysis"
-    folder.mkdir(parents=True, exist_ok=True)
-    seed = tcfg.seeds[0]
-    primary = runs[(runs["split"] == "eval") & (runs["seed"] == seed)].set_index("arm")[list(METRICS)]
-    primary = primary.rename(index={a: display_variant_name(v) for a, v in TUNING_ARMS.items()})
-    sections = [f"## Primary benchmark: {split} split", "",
-                _markdown(primary.round(4)), ""]
+    folder = analysis_dir(cfg, FINETUNED)
+    states = [state for state in BACKBONE_STATES if len(select_backbone(runs, state))]
+    sections = [f"# Downstream boll detection ({split} split)", ""]
+    for state in states:
+        sections += [f"## Result: {state.upper()} backbone", f"({BACKBONE_STATES[state]})", "",
+                     _markdown(detection_table(runs, state).set_index("model")), ""]
     print("\n".join(sections))
-    overlap = overlap_comparison(cfg, tcfg, ocfg, runs)
-    diagnostics = training_diagnostics(cfg, runs, tcfg)
-    report = "\n".join(sections + [overlap["text"], "", diagnostics])
+    for state in states:
+        sections += [overlap_comparison(cfg, tcfg, ocfg, runs, state)["text"], "",
+                     training_diagnostics(cfg, runs, tcfg, state)]
+    report = "\n".join(sections)
     path = folder / "final_report.md"
     path.write_text(report)
     print(f"Report saved to {path}")

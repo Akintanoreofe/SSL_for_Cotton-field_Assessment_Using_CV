@@ -69,6 +69,7 @@ VARIANT_DISPLAY_NAMES = {
     "coco_finetuned": "COCO Backbone, Fine-Tuned on Boll Detection",
 }
 FINETUNED_SUFFIX = "_finetuned"
+BACKBONE_LAYERS = 10  # YOLOv8 layers 0-9; the neck and Detect head follow
 
 
 def display_variant_name(variant: str) -> str:
@@ -956,6 +957,47 @@ def apply_backbone_freeze_warmup(trainer, freeze_epochs: int) -> None:
             layer.eval()
 
 
+def keep_backbone_in_eval(trainer) -> None:
+    """Keep frozen BatchNorm statistics fixed; ``freeze`` alone stops only the gradients in some versions."""
+    model = trainer.model.module if hasattr(trainer.model, "module") else trainer.model
+    for layer in model.model[:BACKBONE_LAYERS]:
+        layer.eval()
+
+
+def backbone_tensors_changed(weights: Path, variant: str, sources: WeightSources) -> Optional[Tuple[int, int]]:
+    """Compare the backbone of a detector with the pretrained backbone it should start from.
+
+    Parameters
+    ----------
+    weights : pathlib.Path
+        Detector checkpoint.
+    variant : str
+        Variant whose pretrained backbone is the reference.
+    sources : WeightSources
+        Location of the pretrained weights.
+
+    Returns
+    -------
+    tuple of int or None
+        ``(changed, total)`` tensors: weights and BatchNorm statistics of the
+        first ten layers. ``0`` changed means the backbone was frozen. ``None``
+        when the pretrained weights are not available for comparison.
+    """
+    source = sources.lejepa_checkpoint if variant == "lejepa" else sources.coco_weights
+    if not Path(source).is_file():
+        return None
+    reference = nn.ModuleList(list(build_backbone_for_variant(variant, sources).layers[:BACKBONE_LAYERS])).state_dict()
+    current = nn.ModuleList(list(YOLO(str(weights)).model.model[:BACKBONE_LAYERS])).state_dict()
+    names = [name for name, tensor in reference.items() if tensor.is_floating_point()]
+    changed = 0
+    for name in names:
+        expected, actual = reference[name].cpu().float(), current[name].cpu().float()
+        # Checkpoints are stored in half precision, so allow its rounding error.
+        tolerance = 2e-3 * max(float(expected.abs().max()), 1e-4)
+        changed += expected.shape != actual.shape or float((expected - actual).abs().max()) > tolerance
+    return changed, len(names)
+
+
 def finetune_detector(init_weights: str, data_yaml: Path, cfg: DetectionEvalConfig,
                       run_name: str, device: str,
                       coco_state: Optional[Dict[str, torch.Tensor]] = None,
@@ -1011,6 +1053,8 @@ def finetune_detector(init_weights: str, data_yaml: Path, cfg: DetectionEvalConf
     if cfg.backbone_lr_mult != 1.0:
         model.add_callback("on_train_start", partial(set_backbone_lr_multiplier,
                                                      multiplier=cfg.backbone_lr_mult))
+    if cfg.freeze is not None and cfg.freeze >= BACKBONE_LAYERS:
+        model.add_callback("on_train_batch_start", keep_backbone_in_eval)
     if cfg.freeze_backbone_epochs:
         model.add_callback("on_train_epoch_start", partial(apply_backbone_freeze_warmup,
                                                             freeze_epochs=cfg.freeze_backbone_epochs))
