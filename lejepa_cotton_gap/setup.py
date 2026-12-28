@@ -32,5 +32,5 @@ setup(
         "pyyaml",
         "tqdm",
     ],
-    extras_require={"notebook": ["jupyter", "ipykernel", "nbformat"]},
+    extras_require={"notebook": ["jupyter", "ipykernel", "nbformat", "imageio-ffmpeg"]},
 )
