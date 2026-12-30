@@ -957,6 +957,112 @@ def apply_backbone_freeze_warmup(trainer, freeze_epochs: int) -> None:
             layer.eval()
 
 
+# Ultralytics stores checkpoints in half precision, which clips larger magnitudes (e.g. BatchNorm variances).
+FP16_MAX = float(torch.finfo(torch.float16).max)  # 65504
+
+
+def clipped_values(state: Dict[str, torch.Tensor], at_limit: bool = False) -> Dict[str, int]:
+    """Count the values per tensor that half precision cannot hold.
+
+    Parameters
+    ----------
+    state : dict of str to torch.Tensor
+        State dictionary.
+    at_limit : bool, default=False
+        Also count values equal to the limit, i.e. those already clipped in a saved checkpoint.
+
+    Returns
+    -------
+    dict of str to int
+        Only tensors with at least one such value.
+    """
+    counts = {}
+    for name, tensor in state.items():
+        if tensor.is_floating_point():
+            size = tensor.detach().float().abs()
+            count = int((size >= FP16_MAX if at_limit else size > FP16_MAX).sum())
+            if count:
+                counts[name] = count
+    return counts
+
+
+def remember_unclipped_values(trainer, store: Dict[str, Dict[str, torch.Tensor]]) -> None:
+    """Keep the tensors that were clipped when Ultralytics just saved ``last.pt`` / ``best.pt``."""
+    state = trainer.ema.ema.state_dict()
+    values = {name: state[name].detach().cpu().float().clone() for name in clipped_values(state)}
+    store["last.pt"] = values
+    if trainer.best_fitness == trainer.fitness:  # the same condition under which best.pt is written
+        store["best.pt"] = values
+
+
+def write_full_precision(weights: Path, values: Dict[str, torch.Tensor], output: Optional[Path] = None) -> Path:
+    """Save a checkpoint in full precision with some of its tensors replaced.
+
+    Parameters
+    ----------
+    weights : pathlib.Path
+        Ultralytics checkpoint.
+    values : dict of str to torch.Tensor
+        Tensors to put back, by name in the detector state dictionary.
+    output : pathlib.Path or None, default=None
+        Destination; ``None`` replaces ``weights``.
+
+    Returns
+    -------
+    pathlib.Path
+        The written file.
+    """
+    weights = Path(weights)
+    output = Path(output or weights)
+    checkpoint = torch.load(weights, map_location="cpu", weights_only=False)
+    model = checkpoint["model"].float()
+    state = model.state_dict()
+    with torch.no_grad():
+        for name, value in values.items():
+            state[name].copy_(value)
+    temporary = output.with_name(output.name + ".tmp")
+    torch.save({**checkpoint, "model": model}, temporary)
+    temporary.replace(output)
+    return output
+
+
+def restore_frozen_backbone(weights: Path, variant: str, sources: WeightSources) -> Path:
+    """Undo half-precision clipping in the backbone of a frozen-backbone detector.
+
+    A frozen backbone equals the pretrained one, so its clipped values can be
+    restored exactly. Call this only after the backbone was confirmed frozen.
+
+    Parameters
+    ----------
+    weights : pathlib.Path
+        Detector checkpoint; it is never modified.
+    variant : str
+        Variant whose pretrained backbone is copied back.
+    sources : WeightSources
+        Location of the pretrained weights.
+
+    Returns
+    -------
+    pathlib.Path
+        ``best_exact_backbone.pt`` next to ``weights``, or ``weights`` itself
+        when nothing was clipped or the pretrained weights are unavailable.
+    """
+    source = sources.lejepa_checkpoint if variant == "lejepa" else sources.coco_weights
+    if not Path(source).is_file():
+        return Path(weights)
+    reference = nn.ModuleList(list(build_backbone_for_variant(variant, sources).layers[:BACKBONE_LAYERS])).state_dict()
+    current = YOLO(str(weights)).model.state_dict()
+    lost = [name for name in clipped_values(reference)
+            if not torch.equal(reference[name].cpu().float(), current[f"model.{name}"].cpu().float())]
+    if not lost:
+        return Path(weights)
+    output = write_full_precision(weights, {f"model.{name}": tensor for name, tensor in reference.items()},
+                                  Path(weights).with_name("best_exact_backbone.pt"))
+    print(f"{weights}: half-precision storage had clipped {len(lost)} backbone tensors; "
+          f"the exact pretrained backbone is restored in {output.name}.")
+    return output
+
+
 def keep_backbone_in_eval(trainer) -> None:
     """Keep frozen BatchNorm statistics fixed; ``freeze`` alone stops only the gradients in some versions."""
     model = trainer.model.module if hasattr(trainer.model, "module") else trainer.model
@@ -981,7 +1087,8 @@ def backbone_tensors_changed(weights: Path, variant: str, sources: WeightSources
     tuple of int or None
         ``(changed, total)`` tensors: weights and BatchNorm statistics of the
         first ten layers. ``0`` changed means the backbone was frozen. ``None``
-        when the pretrained weights are not available for comparison.
+        when the pretrained weights are not available for comparison. Values
+        clipped by half-precision storage do not count as a change.
     """
     source = sources.lejepa_checkpoint if variant == "lejepa" else sources.coco_weights
     if not Path(source).is_file():
@@ -992,9 +1099,13 @@ def backbone_tensors_changed(weights: Path, variant: str, sources: WeightSources
     changed = 0
     for name in names:
         expected, actual = reference[name].cpu().float(), current[name].cpu().float()
-        # Checkpoints are stored in half precision, so allow its rounding error.
+        if expected.shape != actual.shape:
+            changed += 1
+            continue
+        # Checkpoints are stored in half precision: allow its rounding error and its largest value.
+        expected, actual = expected.clamp(-FP16_MAX, FP16_MAX), actual.clamp(-FP16_MAX, FP16_MAX)
         tolerance = 2e-3 * max(float(expected.abs().max()), 1e-4)
-        changed += expected.shape != actual.shape or float((expected - actual).abs().max()) > tolerance
+        changed += not float((expected - actual).abs().max()) <= tolerance  # NaN counts as changed
     return changed, len(names)
 
 
@@ -1058,6 +1169,8 @@ def finetune_detector(init_weights: str, data_yaml: Path, cfg: DetectionEvalConf
     if cfg.freeze_backbone_epochs:
         model.add_callback("on_train_epoch_start", partial(apply_backbone_freeze_warmup,
                                                             freeze_epochs=cfg.freeze_backbone_epochs))
+    unclipped: Dict[str, Dict[str, torch.Tensor]] = {}
+    model.add_callback("on_model_save", partial(remember_unclipped_values, store=unclipped))
     if epoch_callback is not None:
         model.add_callback("on_fit_epoch_end",
                            lambda trainer: epoch_callback(int(trainer.epoch), dict(trainer.metrics)))
@@ -1076,7 +1189,13 @@ def finetune_detector(init_weights: str, data_yaml: Path, cfg: DetectionEvalConf
     )
     if final_metrics is not None:
         final_metrics.update(model.trainer.metrics)
-    return Path(model.trainer.save_dir), init_report
+    run_dir = Path(model.trainer.save_dir)
+    for file_name, values in unclipped.items():
+        if values and (run_dir / "weights" / file_name).is_file():
+            write_full_precision(run_dir / "weights" / file_name, values)
+            print(f"[{run_name}] {file_name} saved in full precision ({len(values)} tensors exceed the "
+                  f"half-precision limit of {FP16_MAX:.0f}).")
+    return run_dir, init_report
 
 
 def validate_detector(weights: Path, data_yaml: Path, cfg: DetectionEvalConfig,

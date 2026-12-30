@@ -155,6 +155,7 @@ def prompt_saved_detectors(
     defaults: Optional[Dict[str, Optional[PathLike]]] = None,
     input_fn: Callable[[str], str] = input,
     max_attempts: int = 5,
+    train_missing: bool = False,
 ) -> Dict[str, Path]:
     """Find the saved frozen- and fine-tuned-backbone detectors, asking for any that is missing.
 
@@ -176,6 +177,9 @@ def prompt_saved_detectors(
         Prompt function (replaceable for tests).
     max_attempts : int, default=5
         Invalid answers allowed per model before giving up.
+    train_missing : bool, default=False
+        Leave models that are not found for training instead of asking, so the
+        notebook runs from top to bottom. A wrong path in ``defaults`` is still asked about.
 
     Returns
     -------
@@ -203,6 +207,9 @@ def prompt_saved_detectors(
             chosen[name] = saved[name]
             continue
         path = clean_path(default) if default is not None else None
+        if path is None and train_missing:
+            print(f"[{name}] not found in {cfg.runs_dir}: will be trained.")
+            continue
         for attempt in range(max_attempts + 1):
             if path is None:
                 if attempt == max_attempts:

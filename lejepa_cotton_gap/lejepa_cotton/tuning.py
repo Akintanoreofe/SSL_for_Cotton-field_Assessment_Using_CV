@@ -29,12 +29,14 @@ from .core_evaluation import (
     BACKBONE_LAYERS,
     DetectionEvalConfig,
     backbone_tensors_changed,
+    clipped_values,
     coco_state_dict,
     detection_init_weights,
     display_variant_name,
     ensure_detection_split,
     finetune_detector,
     prepare_detection_split,
+    restore_frozen_backbone,
     ultralytics_device,
     validate_detector,
 )
@@ -421,6 +423,35 @@ def check_backbone_state(weights: Path, cfg: DetectionEvalConfig, arm: str, back
     return evidence
 
 
+def exact_detector(weights: Path, cfg: DetectionEvalConfig, arm: str, backbone: str) -> Path:
+    """Return the file to score, undoing half-precision clipping where that is possible.
+
+    A frozen backbone is restored from the pretrained weights. The clipped
+    values of a fine-tuned one are not stored anywhere, so it is only reported.
+    """
+    if backbone == FROZEN:
+        check_backbone_state(weights, cfg, arm, backbone)
+        return restore_frozen_backbone(weights, TUNING_ARMS[arm], cfg.weights)
+    state = YOLO(str(weights)).model.state_dict()
+    clipped = {name: count for name, count in clipped_values(state, at_limit=True).items()
+               if name.endswith("running_var")}
+    if clipped and not clipped_values(state):  # values above the limit mean it was saved in full precision
+        print(f"NOTE: {weights} was saved in half precision, which clipped {sum(clipped.values())} BatchNorm "
+              f"variances ({', '.join(clipped)}). It is scored as saved; new trainings keep the exact values.")
+    return Path(weights)
+
+
+def reusable_run(cfg: DetectionEvalConfig, name: str, arm: str, backbone: str) -> Optional[Path]:
+    """``best.pt`` of a finished final run with the expected backbone state, else ``None``."""
+    weights = cfg.runs_dir / name / "weights" / "best.pt"
+    try:
+        finished, _ = check_saved_detector(weights, cfg)
+        check_backbone_state(weights, cfg, arm, backbone)
+    except (FileNotFoundError, ValueError):
+        return None
+    return weights if finished else None
+
+
 def find_frozen_runs(cfg: DetectionEvalConfig, arm: str) -> List[str]:
     """Run folders of any name whose detector kept the pretrained backbone of ``arm``, newest first.
 
@@ -597,7 +628,8 @@ def retrain_best(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConfig(),
     weights : dict of str to pathlib.Path or None, default=None
         Saved detectors to evaluate (run name to ``.pt``), as returned by
         :func:`lejepa_cotton.prompts.prompt_saved_detectors`. Takes precedence
-        over ``reuse_existing``; runs left out are trained.
+        over ``reuse_existing``; runs left out are trained, unless they were
+        finished since ``weights`` was collected (e.g. when a cell is run again).
 
     Returns
     -------
@@ -608,6 +640,7 @@ def retrain_best(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConfig(),
         pretrained backbone; also saved to ``<output_dir>/optuna/final_runs.csv``
         and ``final_summary.csv`` (evaluation split, mean ± std per arm).
     """
+    keep_finished = weights is not None
     if weights is None:
         weights = find_saved_detectors(cfg, tcfg) if reuse_existing else {}
     runs_needed = final_run_names(tcfg)
@@ -618,6 +651,13 @@ def retrain_best(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConfig(),
         arm, _, backbone = runs_needed[name]
         check_saved_detector(path, cfg)
         check_backbone_state(path, cfg, arm, backbone)
+    if keep_finished:
+        weights = dict(weights)
+        for name, (arm, _, backbone) in runs_needed.items():
+            finished_run = reusable_run(cfg, name, arm, backbone) if name not in weights else None
+            if finished_run is not None:
+                print(f"[{name}] already trained: using {finished_run}")
+                weights[name] = finished_run
     warn_if_not_comparable(cfg, weights)
     device = ultralytics_device(select_device(cfg.device))
     folder = cfg.output_dir / "optuna"
@@ -636,7 +676,7 @@ def retrain_best(cfg: DetectionEvalConfig, tcfg: TuningConfig = TuningConfig(),
     rows = []
     for name, (arm, seed, backbone) in runs_needed.items():
         if name in weights:
-            best = Path(weights[name])
+            best = exact_detector(Path(weights[name]), cfg, arm, backbone)
             print(f"[{name}] evaluating saved model {best} (no training)", flush=True)
             rows.extend(score_detector(best, data_yaml, cfg, arm, seed, device, backbone))
             continue
